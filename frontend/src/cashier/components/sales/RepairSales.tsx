@@ -13,7 +13,7 @@ import { createPortal } from "react-dom";
 import CreditCustomerPicker, { type POSCreditCustomer } from "./CreditCustomerPicker";
 import RepairInvoicePrintable, { repairInvoicePageCss } from "@/cashier/components/sales/RepairInvoicePrintable";
 import { useRepair, findDealer, isInHouseDealer, dealerKey } from "@/cashier/contexts/RepairContext";
-import { useCreditAccounts, reconcileJobDiscount } from "@/lib/credit/api";
+import { useCreditAccounts, reconcileJobDiscount, postJobToCredit } from "@/lib/credit/api";
 import type { CompletionType } from "@/cashier/contexts/RepairContext";
 import { fetchNextInvoiceNo } from "@/lib/sales/invoiceNo";
 import InvoiceNoBadge from "@/cashier/components/sales/InvoiceNoBadge";
@@ -1199,6 +1199,39 @@ export default function RepairSales({ initialDealer, initialJobId }: {
    *
    * Safe for jobs not present in the live repair list — updateJob simply no-ops.
    */
+  /**
+   * Make sure an unpaid balance actually landed on an account.
+   *
+   * Marking the jobs Delivered is what raises the charge, inside the database —
+   * but that step deliberately swallows its own errors so a handover is never
+   * blocked, which also meant a failure was never seen. INV-000411 went out on
+   * credit to Phone House for Rs. 2,900 and no charge was ever recorded.
+   *
+   * So the till asks again, job by job (the database refuses to charge a job
+   * twice, so this can't double up), and says so plainly when the money still
+   * isn't on anyone's account. Runs before the sale is recorded, so the charges
+   * get the invoice number stamped on them.
+   */
+  const ensureCharged = async (snap: BilledSnapshot, no: string) => {
+    if (!snap.isCredit || snap.badDebt > 0) return;
+    const failed: string[] = [];
+    let charged = false;
+    for (const r of snap.repairs) {
+      try {
+        if (await postJobToCredit(r.id)) charged = true;
+      } catch (e) {
+        failed.push(`${r.id}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (failed.length > 0 || !charged) {
+      toast.dialog(
+        "error",
+        `${no}: the unpaid Rs. ${snap.finalDue.toLocaleString()} is not on any credit account`,
+        `The invoice is saved, but nothing was charged to ${snap.customerName || "the customer"}. Tell an Admin before the next sale, so it can be put on the account.${failed.length ? "\n\n" + failed.join("\n") : ""}`,
+      );
+    }
+  };
+
   const markIssued = async () => {
     const nowISO = new Date().toISOString();
     // Spread across the jobs on the invoice, largest first, so a multi-job bill
@@ -1292,6 +1325,7 @@ export default function RepairSales({ initialDealer, initialJobId }: {
     const snap = takeSnapshot();
     setInvoiceSnapshot(snap);
     await markIssued();
+    await ensureCharged(snap, no);
     if (snap.effectiveReceived > 0) {
       addEntry("in", `Cash — Repair Invoice ${no} (${selectedDealer})`, snap.effectiveReceived);
     }
@@ -1362,6 +1396,7 @@ export default function RepairSales({ initialDealer, initialJobId }: {
     const snap = takeSnapshot();
     setInvoiceSnapshot(snap);
     await markIssued();
+    await ensureCharged(snap, no);
     if (effectiveReceived > 0) {
       addEntry("in", `Cash — Repair Issued ${selectedDealer}`, effectiveReceived);
     }

@@ -169,6 +169,12 @@ export interface RepairJob {
   /** Part of the bill the shop gave up on at handover. Reduces what is owed
     *  without pretending it was paid or that the price was lower. */
   writtenOff?: number;
+  /** Paid since handover through the customer's credit account, worked out
+   *  from the invoice (see lib/repair/creditSettled). Never stored. */
+  settledOnCredit?: number;
+  /** False when the customer asked for no messages about this job. Anything
+   *  else, including a job from before the question existed, means yes. */
+  sendSms?: boolean;
   cancelReason?: string;
   cancelledAt?: string;          // ISO date the job was cancelled
   cancelledBy?: string;          // who requested / actioned the cancellation

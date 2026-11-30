@@ -183,6 +183,8 @@ export function rowToJob(row: JobRow): RepairJob {
     handover: opt(row.handover),
     warrantyId: opt(row.warranty_id),
     completionType: opt(row.completion_type),
+    // Absent until migration 20261128000099: everyone gets messages, as before.
+    sendSms: (row as { send_sms?: boolean | null }).send_sms !== false,
   };
 }
 
@@ -259,6 +261,7 @@ export function jobToRow(job: Partial<RepairJob>): Record<string, unknown> {
   set("handover", job.handover);
   set("warranty_id", job.warrantyId);
   set("completion_type", job.completionType);
+  set("send_sms", job.sendSms);
 
   return row;
 }
@@ -603,6 +606,9 @@ export async function insertJob(job: Omit<RepairJob, "id"> & { id?: string }): P
     .single();
 
   if (error) {
+    if (/send_sms/.test(error.message)) {
+      throw new Error("Saving \"no messages\" needs migration 20261128000099_job_send_sms.sql — run it in Supabase first, or choose Yes for now.");
+    }
     // 23505 is unique_violation, which for an insert here is always the job
     // number. "duplicate key value violates..." means nothing at a counter.
     if (error.code === "23505") {
@@ -665,7 +671,10 @@ export async function patchJob(id: string, changes: Partial<RepairJob>): Promise
     .select("*")
     .single();
 
-  if (error) throw new Error(`Could not update ${id}: ${error.message}`);
+  if (error) {
+    if (/send_sms/.test(error.message)) throw new Error("Turning messages off needs migration 20261128000099_job_send_sms.sql — run it in Supabase first.");
+    throw new Error(`Could not update ${id}: ${error.message}`);
+  }
   return rowToJob(data as JobRow);
 }
 

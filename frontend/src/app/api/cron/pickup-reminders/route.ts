@@ -99,7 +99,12 @@ export async function GET(request: Request) {
   // customer of ours to remind; the dealer already knows their own device.
   const { data: dealerRows } = await admin.from("repair_dealers").select("id, in_house");
   const inHouseIds = new Set(((dealerRows ?? []) as DealerRow[]).filter(d => d.in_house).map(d => d.id));
+  // Customers who said no to messages. A separate read, so a database without
+  // the column (migration 20261128000099) still sends reminders as before.
+  const { data: noSms } = await admin.from("repair_jobs").select("id").eq("send_sms", false);
+  const optedOut = new Set(((noSms ?? []) as { id: string }[]).map(r => r.id));
   const eligible = ((rows ?? []) as JobRow[])
+    .filter(r => !optedOut.has(r.id))
     .filter(r => r.dealer_id == null || inHouseIds.has(r.dealer_id))
     .filter(r => daysSince(r.completed_at) % 7 === 0);
 

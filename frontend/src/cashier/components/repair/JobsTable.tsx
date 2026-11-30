@@ -48,6 +48,8 @@ import { normaliseModelNumber } from "@/cashier/data/modelNumbers";
 import { phoneMatches } from "@/lib/repair/phoneSearch";
 import { docDate } from "@/lib/docDate";
 import { requestUnitCost } from "@/lib/repair/partCost";
+import { creditSettlements } from "@/lib/repair/creditSettled";
+import { useSales } from "@/cashier/contexts/SalesContext";
 
 interface FinishJobData {
   actionTaken: string;
@@ -216,6 +218,11 @@ const cashReturnOf = (j: RepairJob) =>
  * The settlement is recorded on the handover, so the advance is what is left
  * after taking it back off. No stored figure changes; only the reading does.
  */
+/** Everything this job has been paid: at the counter, plus since on credit. */
+const jobPaid = (j: RepairJob) => j.advancePaid + (j.settledOnCredit ?? 0);
+/** What it still owes. */
+const jobBalance = (j: RepairJob) => j.estimatedCost - jobPaid(j);
+
 const advanceAtIntake = (j: RepairJob) =>
   Math.max(0, j.advancePaid - (j.handover?.balanceSettled ?? 0));
 
@@ -343,16 +350,16 @@ const COLUMNS: Record<ColId, ColSpec> = {
   },
   /** Everything the customer has actually handed over, advance plus settlement. */
   paidAmount: {
-    sortOn: j => j.advancePaid,
+    sortOn: j => jobPaid(j),
     label: "Paid Amount",
     align: "right",
     render: j => {
-      const paid = j.advancePaid;
+      const paid = jobPaid(j);
       return paid > 0
         ? <span style={{ fontSize: 12.5, fontWeight: 600, color: "#4ade80" }}>{rs(paid)}</span>
         : <span style={{ fontSize: 12, color: "var(--text-muted)" }}>—</span>;
     },
-    sum: j => j.advancePaid,
+    sum: j => jobPaid(j),
   },
   finalBill: {
     sortOn: j => (cashReturnOf(j) > 0 ? -cashReturnOf(j) : j.estimatedCost),
@@ -397,7 +404,7 @@ const COLUMNS: Record<ColId, ColSpec> = {
     sum: j => (j.advanceRefundedOn ? 0 : advanceAtIntake(j)),
   },
   balance: {
-    sortOn: j => (cashReturnOf(j) > 0 ? -cashReturnOf(j) : isNotCharged(j) ? 0 : j.estimatedCost - j.advancePaid),
+    sortOn: j => (cashReturnOf(j) > 0 ? -cashReturnOf(j) : isNotCharged(j) ? 0 : jobBalance(j)),
     label: "Balance",
     align: "right",
     render: j => {
@@ -427,13 +434,23 @@ const COLUMNS: Record<ColId, ColSpec> = {
           </div>
         );
       }
-      const b = j.estimatedCost - j.advancePaid;
-      return <span style={{ fontSize: 12.5, fontWeight: 600, color: b > 0 ? "#f87171" : "#4ade80" }}>{rs(b)}</span>;
+      const b = jobBalance(j);
+      const onCredit = j.settledOnCredit ?? 0;
+      return (
+        <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-end", gap: 2 }}>
+          <span style={{ fontSize: 12.5, fontWeight: 600, color: b > 0 ? "#f87171" : "#4ade80" }}>{rs(b)}</span>
+          {onCredit > 0 && (
+            <span style={{ fontSize: 10.5, fontWeight: 700, color: "#4ade80" }} title={`${rs(onCredit)} paid on the credit account since handover`}>
+              {b > 0 ? `${rs(onCredit)} paid on credit` : "Settled on credit"}
+            </span>
+          )}
+        </div>
+      );
     },
     // A return owes nothing, so it contributes nothing to the column total.
     // Left in as a plain subtraction it contributed MINUS the advance, quietly
     // reducing the outstanding figure for the whole shop.
-    sum: j => (cashReturnOf(j) > 0 ? -cashReturnOf(j) : isNotCharged(j) ? 0 : j.estimatedCost - j.advancePaid),
+    sum: j => (cashReturnOf(j) > 0 ? -cashReturnOf(j) : isNotCharged(j) ? 0 : jobBalance(j)),
   },
   estCompletion: { sortOn: j => j.estimatedCompletion, label: "Est. Completion", render: j => <DueDate job={j} /> },
   /** Quote with the date it is promised for — one column, two lines. */
@@ -1352,7 +1369,7 @@ export function JobDetailsModal({ job, onClose, onFinishJob, onIssueJob, onCance
   const quoted   = Number(val("originalEstimate") ?? val("estimatedCost") ?? 0);
   // Read through the draft so it moves while the two figures above it are
   // being corrected. Off the saved row it would contradict them.
-  const balance = Number(val("estimatedCost") ?? 0) - Number(val("advancePaid") ?? 0);
+  const balance = Number(val("estimatedCost") ?? 0) - Number(val("advancePaid") ?? 0) - (job.settledOnCredit ?? 0);
 
   // Outside-agent trips for this job (cancelled ones cost nothing). The cost
   // is what was charged once it came back, or the quote while it is still out.
@@ -1670,6 +1687,19 @@ export function JobDetailsModal({ job, onClose, onFinishJob, onIssueJob, onCance
               {field("Name", "customerName")}
               {field("Contact no.", "phone", { kind: "phone" })}
               {field("Customer email", "customerEmail", { type: "email", grow: true })}
+              <div>
+                <label style={lab}>Messages</label>
+                {editing ? (
+                  <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--text-primary)", cursor: "pointer", fontFamily: "'Plus Jakarta Sans', sans-serif" }}>
+                    <input type="checkbox" checked={val("sendSms") !== false} onChange={e => setDraft(d => ({ ...d, sendSms: e.target.checked }))} />
+                    Send messages about this job
+                  </label>
+                ) : (
+                  <p style={{ fontSize: 12.5, fontWeight: 600, color: job.sendSms === false ? "#dc2626" : "var(--text-primary)", fontFamily: "'Plus Jakarta Sans', sans-serif" }}>
+                    {job.sendSms === false ? "Off: customer asked for none" : "On"}
+                  </p>
+                )}
+              </div>
             </>)}
 
             {section(<Smartphone size={11} strokeWidth={2.4} />, "Device", "#4ade80", <>
@@ -2469,7 +2499,14 @@ interface JobsTableProps {
 
 export default function JobsTable({ view = "All", title, icon: Icon, description, initialSearch, openJobId }: JobsTableProps) {
   const { addEntry } = useCashRegister();
-  const { jobs: allJobs, updateJob, dealers } = useRepair();
+  const { jobs: storedJobs, updateJob, dealers } = useRepair();
+  const { sales } = useSales();
+  // A job billed on credit is paid off when its account is settled, and the
+  // invoice knows that even though the job's own figures don't.
+  const allJobs = useMemo(() => {
+    const settled = creditSettlements(storedJobs, sales);
+    return settled.size === 0 ? storedJobs : storedJobs.map(j => (settled.has(j.id) ? { ...j, settledOnCredit: settled.get(j.id) } : j));
+  }, [storedJobs, sales]);
   const toast = useToast();
 
   /** Manual pickup reminder — same SMS event the daily cron job sends
@@ -2938,7 +2975,7 @@ export default function JobsTable({ view = "All", title, icon: Icon, description
                 const StatusIcon = sc.icon;
                 const label = jobLabel(job);
                 const meta = VIEW_META[label as Exclude<RepairView, "All">] ?? sc;
-                const balance = job.estimatedCost - job.advancePaid;
+                const balance = jobBalance(job);
                 return (
                   <tr key={job.id} style={{ borderBottom: i < visibleJobs.length - 1 || jobs.length > visibleJobs.length ? "1px solid var(--border)" : "none", transition: "background 0.15s" }}
                     onMouseEnter={(e) => (e.currentTarget as HTMLTableRowElement).style.background = "var(--bg-card-hover)"}

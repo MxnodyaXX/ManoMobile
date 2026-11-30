@@ -54,7 +54,10 @@ export default function CustomerMessageModal({ job, onClose }: Props) {
   const parts = smsPartCount(msg);
 
   /** Send through the Text.lk gateway. The token never leaves the server. */
+  const noMessages = job.sendSms === false;
+
   const sendBySms = async () => {
+    if (noMessages) return;
     if (!job.phone?.trim()) {
       setSmsNotice({ ok: false, text: "This job has no customer phone number recorded." });
       return;
@@ -157,17 +160,26 @@ export default function CustomerMessageModal({ job, onClose }: Props) {
             </div>
           )}
 
+          {noMessages && (
+            <div style={{ display: "flex", gap: 8, padding: "10px 12px", borderRadius: 10, background: "rgba(220,38,38,0.08)", border: "1px solid rgba(220,38,38,0.3)" }}>
+              <AlertCircle size={14} color="#f87171" style={{ flexShrink: 0, marginTop: 1 }} />
+              <p style={{ fontSize: 11.5, color: "var(--text-secondary)", fontFamily: ff, lineHeight: 1.5 }}>
+                The customer asked not to be messaged about this repair, so SMS and WhatsApp are off. The cashier can turn messages back on in the job&apos;s details.
+              </p>
+            </div>
+          )}
+
           {/* Actions */}
           <div style={{ display: "flex", gap: 8 }}>
             <button
               onClick={sendBySms}
-              disabled={sending}
+              disabled={sending || noMessages}
               title={`Sends from "Mano Mobile" to ${job.phone || "the customer"}`}
               style={{
                 flex: 1, display: "flex", alignItems: "center", justifyContent: "center", gap: 7,
                 padding: "10px", borderRadius: 10, border: "none", fontSize: 13, fontWeight: 700,
-                background: TA, color: "#04231a", cursor: sending ? "wait" : "pointer",
-                opacity: sending ? 0.7 : 1, fontFamily: ff,
+                background: TA, color: "#04231a", cursor: noMessages ? "not-allowed" : sending ? "wait" : "pointer",
+                opacity: sending || noMessages ? 0.45 : 1, fontFamily: ff,
               }}
             >
               <Send size={14} /> {sending ? "Sending…" : `Send SMS${parts > 1 ? ` (${parts} parts)` : ""}`}
@@ -181,7 +193,7 @@ export default function CustomerMessageModal({ job, onClose }: Props) {
               {copied ? <CheckCircle size={14} /> : <Copy size={14} />}
               {copied ? "Copied!" : "Copy Message"}
             </button>
-            <a
+            {!noMessages && <a
               href={`https://wa.me/${job.phone.replace(/\D/g, "")}?text=${encodeURIComponent(msg)}`}
               target="_blank" rel="noopener noreferrer"
               onClick={() => addActivity({ jobId: job.id, type: "message_sent", description: `WhatsApp message opened: "${tpl.label}"` })}
@@ -192,7 +204,7 @@ export default function CustomerMessageModal({ job, onClose }: Props) {
               }}
             >
               <MessageCircle size={14} /> WhatsApp
-            </a>
+            </a>}
           </div>
         </div>
       </div>

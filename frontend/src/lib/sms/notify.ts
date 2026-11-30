@@ -24,6 +24,8 @@ export function notifyJobEvent(
   // Demo mode has no session, so a send would only 401.
   if (!isSupabaseConfigured()) return;
   if (!job?.phone?.trim()) return;
+  // The customer said no to messages about this job.
+  if (job.sendSms === false) return;
 
   void (async () => {
     try {

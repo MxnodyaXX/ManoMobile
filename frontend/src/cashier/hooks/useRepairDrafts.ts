@@ -21,6 +21,8 @@ export interface RepairFormData {
   customerNIC: string;
   customerContact: string;
   customerEmail: string;
+  /** Whether to message this customer about the job. Older drafts lack it: yes. */
+  sendSms?: boolean;
 
   // Step 1 — Device Information / Device Faults (merged in alongside the
   // dealer and customer fields; used to be its own step)

@@ -645,6 +645,28 @@ function Step1({ data, onChange, isMobile, dealers, errors, nextJobNo, dealerNoC
                   />
                 </div>
               </div>
+              <div style={{ marginTop: 12 }}>
+                <label style={labelStyle}>Send messages about this repair?</label>
+                <div style={{ display: "flex", gap: 8 }}>
+                  {([[true, "Yes, send updates"], [false, "No messages"]] as const).map(([value, text]) => {
+                    const on = (data.sendSms !== false) === value;
+                    return (
+                      <button
+                        key={text}
+                        type="button"
+                        onClick={() => onChange({ sendSms: value })}
+                        aria-pressed={on}
+                        style={{ flex: 1, padding: "9px 12px", borderRadius: 8, fontSize: 12.5, fontWeight: 700, cursor: "pointer", fontFamily: "'Plus Jakarta Sans', sans-serif", border: `1px solid ${on ? (value ? "var(--accent)" : "#dc2626") : "var(--border)"}`, background: on ? (value ? "var(--accent-dim)" : "rgba(220,38,38,0.08)") : "transparent", color: on ? (value ? "var(--accent)" : "#dc2626") : "var(--text-secondary)" }}
+                      >
+                        {text}
+                      </button>
+                    );
+                  })}
+                </div>
+                {data.sendSms === false && (
+                  <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 4 }}>Nothing about this job will be sent to the customer, not even by hand.</div>
+                )}
+              </div>
             </>
           );
         })()}
@@ -1417,7 +1439,7 @@ const LAST_DEALER_KEY = "mano_last_dealer";
 
 const INITIAL: FormData = {
   dealerId: "", jobNumber: "", autoJobNumber: true, dealerJobNo: "",
-  customerName: "", customerNIC: "", customerContact: "", customerEmail: "",
+  customerName: "", customerNIC: "", customerContact: "", customerEmail: "", sendSms: true,
   deviceBrand: "", deviceModel: "", deviceModelNumber: "", modelNumberUnavailable: false, deviceIMEI: "", receivedItems: [], faultCheckboxes: [], faultDescription: "",
   estimatedCost: "", advancePaid: "", paymentMethod: "", jobPriority: "Normal", jobNotes: "",
   assignedRepairman: "",
@@ -1919,6 +1941,9 @@ export default function NewRepairForm({ onClose, initialDraft, onStepChange }: {
       // Optional: blank stays undefined so the column is NULL rather than an
       // empty string, which would look like an address the send path could use.
       customerEmail: form.customerEmail.trim() || undefined,
+      // Only sent when it's no, so a yes still saves on a database that hasn't
+      // had the column added yet.
+      ...(form.sendSms === false ? { sendSms: false } : {}),
       // An unidentifiable device has no brand: it is saved as just what was
       // typed ("Chinese clone, no markings"), not "Other Chinese clone".
       // Deliberately not left to detectBrand either — a description like

@@ -67,6 +67,21 @@ export async function POST(request: Request) {
     );
   }
 
+  // ── A job the customer asked not to be messaged about ──
+  // Checked here rather than trusted to each screen, so a hand-typed message is
+  // refused as surely as an automatic one. A database without the column
+  // (migration 20261128000099 not applied) can't say no, so it carries on.
+  if (body.jobId) {
+    const { data: job } = await supabase
+      .from("repair_jobs").select("send_sms").eq("id", body.jobId).maybeSingle();
+    if ((job as { send_sms?: boolean } | null)?.send_sms === false) {
+      return Response.json(
+        { ok: false, error: `The customer asked not to be messaged about ${body.jobId}. Turn messages back on in the job's details if they've changed their mind.` },
+        { status: 403 },
+      );
+    }
+  }
+
   // ── Send, then record the outcome either way ──
   const result = await sendSms(recipient, message);
 
