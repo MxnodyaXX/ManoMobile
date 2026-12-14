@@ -192,6 +192,7 @@ export function useRebuiltInvoice(tx: SaleTx, lines: SaleItem[]): RebuiltInvoice
           lines={accLines}
           discount={tx.discountAmount ?? 0}
           payMethod={tx.paymentMethod ?? "Cash"}
+          paid={tx.paid}
           cashier={tx.cashier}
         />
       ),

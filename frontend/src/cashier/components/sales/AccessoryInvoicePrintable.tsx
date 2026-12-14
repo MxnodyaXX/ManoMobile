@@ -42,6 +42,9 @@ export interface AccessoryInvoiceProps {
   payMethod: string;
   /** Cash handed over; 0 or absent when not counted. */
   received?: number;
+  /** What has been paid against the bill. Absent: in full, unless it went on
+   *  credit, where nothing has. */
+  paid?: number;
   cashier?: string;
   ref?: Ref<HTMLDivElement>;
 }
@@ -50,12 +53,13 @@ const fmt = (n: number) => n.toLocaleString("en-LK");
 const Rs = (n: number) => `Rs. ${n.toLocaleString("en-LK", { minimumFractionDigits: 2 })}`;
 const hasWarranty = (w: string) => !!w && w !== "None";
 
-function totalsOf({ lines, discount, received = 0 }: Pick<AccessoryInvoiceProps, "lines" | "discount" | "received">) {
+function totalsOf({ lines, discount, received = 0, paid, payMethod }: Pick<AccessoryInvoiceProps, "lines" | "discount" | "received" | "paid" | "payMethod">) {
   const subtotal = lines.reduce((s, l) => s + l.unitPrice * l.qty, 0);
   const total = Math.max(0, subtotal - discount);
   const change = received > 0 ? Math.max(0, received - total) : 0;
   const itemCount = lines.reduce((s, l) => s + l.qty, 0);
-  return { subtotal, total, change, itemCount };
+  const paidAmount = Math.min(total, Math.max(0, paid ?? (payMethod === "Credit" ? 0 : total)));
+  return { subtotal, total, change, itemCount, paidAmount, due: Math.max(0, total - paidAmount) };
 }
 
 export default function AccessoryInvoicePrintable(props: AccessoryInvoiceProps) {
@@ -72,7 +76,7 @@ export default function AccessoryInvoicePrintable(props: AccessoryInvoiceProps) 
   }, []);
 
   if (template) {
-    const { subtotal, total, change, itemCount } = totalsOf(props);
+    const { subtotal, total, change, itemCount, paidAmount, due } = totalsOf(props);
     const headerData: ReceiptData = {
       jobId: "", customer: customer.name || "Walk-in", phone: customer.phone, address: "",
       device: "", imei: "", estimate: "", advance: "", remarks: "",
@@ -88,6 +92,7 @@ export default function AccessoryInvoicePrintable(props: AccessoryInvoiceProps) 
       itemCount: String(itemCount),
       subtotal: fmt(subtotal), discount: fmt(discount), total: fmt(total),
       received: received > 0 ? fmt(received) : "", change: received > 0 ? fmt(change) : "",
+      paidAmount: fmt(paidAmount), dueAmount: fmt(due), dueAfterPayment: fmt(due),
     };
     const rows: ReceiptData[] = lines.map((l): ReceiptData => ({
       ...headerData,
@@ -142,9 +147,9 @@ function paginate<T>(rows: T[]): T[][] {
 const label: React.CSSProperties = { fontSize: 7, fontWeight: 700, color: "#6b7280", letterSpacing: "0.14em", textTransform: "uppercase" };
 
 function BuiltInAccessoryInvoice({
-  invoiceNo, createdAt, customer, lines, discount, payMethod, received = 0, cashier, ref, pending,
+  invoiceNo, createdAt, customer, lines, discount, payMethod, received = 0, paid, cashier, ref, pending,
 }: AccessoryInvoiceProps & { pending: boolean }) {
-  const { subtotal, total, change, itemCount } = totalsOf({ lines, discount, received });
+  const { subtotal, total, change, itemCount, paidAmount, due } = totalsOf({ lines, discount, received, paid, payMethod });
   const pages = paginate(lines);
   const startOf = pages.map((_, i) => pages.slice(0, i).reduce((n, p) => n + p.length, 0));
 
@@ -294,6 +299,16 @@ function BuiltInAccessoryInvoice({
                     <span style={{ fontSize: 10, fontWeight: 800, letterSpacing: "0.06em" }}>TOTAL</span>
                     <span style={{ fontSize: 12, fontWeight: 900 }}>{Rs(total)}</span>
                   </div>
+                  {due > 0 && (<>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 8.5, padding: "0.8mm 0", borderBottom: "0.2mm solid #f3f4f6" }}>
+                      <span style={{ color: "#6b7280" }}>Paid</span>
+                      <span>{Rs(paidAmount)}</span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 9.5, fontWeight: 800, padding: "0.8mm 0", color: "#dc2626" }}>
+                      <span>Balance Due</span>
+                      <span>{Rs(due)}</span>
+                    </div>
+                  </>)}
                 </div>
               </div>
             )}

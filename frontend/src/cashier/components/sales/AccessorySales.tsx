@@ -94,6 +94,8 @@ interface CompletedAccessorySale {
   payMethod: string;
   discount: number;
   received: number;
+  /** Paid against the bill: all of it, or on credit only the advance. */
+  paid: number;
   warranties: Record<number, string>;
   cashier: string;
 }
@@ -1429,7 +1431,7 @@ function Step1({
 
 function Step2({
   cart, customer, onCustomerChange, payMethod, onPayMethod, discount, onDiscount,
-  warranties, setWarranties, payReceived, setPayReceived,
+  warranties, setWarranties, payReceived, setPayReceived, advance, setAdvance,
 }: {
   cart: CartItem[];
   customer: CustomerInfo;
@@ -1444,8 +1446,9 @@ function Step2({
   setWarranties: React.Dispatch<React.SetStateAction<Record<number, string>>>;
   payReceived: string;
   setPayReceived: (v: string) => void;
+  advance: string;
+  setAdvance: (v: string) => void;
 }) {
-  const [advance, setAdvance]         = useState("");
   const [sameAsPhone, setSameAsPhone] = useState(false);
   const [printFormat, setPrintFormat] = useState<"POS" | "A5">("POS");
   const [selectedCreditCustomer, setSelectedCreditCustomer] = useState<POSCreditCustomer | null>(null);
@@ -1852,6 +1855,7 @@ function Step2({
                   discount={discountAmt}
                   payMethod={payMethod}
                   received={payMethod === "Cash" ? payReceivedAmt : 0}
+                  paid={payMethod === "Credit" ? advanceAmt : undefined}
                 />
               </FitToWidth>
               <p style={{ fontSize: 10.5, color: "var(--text-muted)", textAlign: "center", margin: "8px 0 12px", fontFamily: "'Plus Jakarta Sans', sans-serif" }}>
@@ -2083,6 +2087,7 @@ function Step3({ sale, onNewSale }: {
             discount={sale.discount}
             payMethod={payMethod}
             received={sale.received}
+            paid={sale.paid}
             cashier={sale.cashier}
           />
         </FitToWidth>
@@ -2110,6 +2115,8 @@ export default function AccessorySales() {
   const [discount, setDiscount] = useState("");
   const [warranties, setWarranties] = useState<Record<number, string>>({});
   const [payReceived, setPayReceived] = useState("");
+  // Paid up front on a credit sale; the rest is what the invoice shows as due.
+  const [advance, setAdvance] = useState("");
   const [completed, setCompleted] = useState<CompletedAccessorySale | null>(null);
   const [invoicing, setInvoicing] = useState(false);
   const [checkoutError, setCheckoutError] = useState<string | null>(null);
@@ -2197,6 +2204,7 @@ export default function AccessorySales() {
     setDiscount("");
     setWarranties({});
     setPayReceived("");
+    setAdvance("");
     setStep(1);
     setCompleted(null);
   };
@@ -2262,6 +2270,8 @@ export default function AccessorySales() {
             setWarranties={setWarranties}
             payReceived={payReceived}
             setPayReceived={setPayReceived}
+            advance={advance}
+            setAdvance={setAdvance}
           />
         )}
       </div>
@@ -2373,6 +2383,7 @@ export default function AccessorySales() {
                   payMethod,
                   discount: discountAmt,
                   received: payMethod === "Cash" ? (parseFloat(payReceived) || 0) : 0,
+                  paid: payMethod === "Credit" ? Math.min(total, parseFloat(advance) || 0) : total,
                   warranties,
                   cashier,
                 });
