@@ -7,6 +7,7 @@ import {
   type ReceiptElement,
   type ReceiptData,
   type ReceiptInvoiceTableElement,
+  type TableSource,
   INVOICE_COLUMNS, invoiceColumns,
 } from "@/lib/repair/receiptElements";
 import { DEFAULT_FONT_FAMILY } from "@/lib/fonts";
@@ -35,13 +36,16 @@ interface ReceiptRenderProps {
   /** How many rows came before this page's slice — so the "No." column keeps
    *  counting up across pages instead of starting over at 1 on each one. */
   tableRowStart?: number;
+  /** A repair-and-products bill: each invoice table prints the list its
+   *  rowsFrom names, at its natural height. */
+  tableRowsBySource?: Partial<Record<TableSource, ReceiptData[]>>;
 }
 
 const mm = (v: number) => `${v}mm`;
 const money = (v: string | undefined) => (v && v.trim() ? `Rs. ${v}` : "—");
 
 const ReceiptRender = forwardRef<HTMLDivElement, ReceiptRenderProps>(function ReceiptRender(
-  { elements, data, widthMm, heightMm, scale = 1, tableRows, tableRowStart = 0 }, ref,
+  { elements, data, widthMm, heightMm, scale = 1, tableRows, tableRowStart = 0, tableRowsBySource }, ref,
 ) {
   return (
     <div
@@ -68,7 +72,7 @@ const ReceiptRender = forwardRef<HTMLDivElement, ReceiptRenderProps>(function Re
             boxSizing: "border-box",
           }}
         >
-          <ElementBody el={el} data={data} tableRows={tableRows} tableRowStart={tableRowStart} />
+          <ElementBody el={el} data={data} tableRows={tableRows} tableRowStart={tableRowStart} tableRowsBySource={tableRowsBySource} />
         </div>
       ))}
     </div>
@@ -140,7 +144,7 @@ function TextBody({ el, text }: { el: Extract<ReceiptElement, { type: "text" }>;
   );
 }
 
-function ElementBody({ el, data, tableRows, tableRowStart = 0 }: { el: ReceiptElement; data: ReceiptData; tableRows?: ReceiptData[]; tableRowStart?: number }) {
+function ElementBody({ el, data, tableRows, tableRowStart = 0, tableRowsBySource }: { el: ReceiptElement; data: ReceiptData; tableRows?: ReceiptData[]; tableRowStart?: number; tableRowsBySource?: Partial<Record<TableSource, ReceiptData[]>> }) {
   switch (el.type) {
     case "text":
       return <TextBody el={el} text={resolveReceiptTokens(el.text, data)} />;
@@ -244,6 +248,7 @@ function ElementBody({ el, data, tableRows, tableRowStart = 0 }: { el: ReceiptEl
       // rows must stay their natural height regardless of how many happen to
       // land on a page, or a short last page stretches every row on it to
       // fill the space the fuller pages needed, ballooning them for no reason.
+      if (tableRowsBySource) return <InvoiceTableBody el={el} rows={tableRowsBySource[el.rowsFrom ?? "repairs"] ?? []} />;
       return <InvoiceTableBody el={el} rows={tableRows ?? [data]} fill={!tableRows} startIndex={tableRowStart} />;
   }
 }
@@ -334,3 +339,82 @@ export function InvoiceTableBody({ el, rows, fill, startIndex = 0, headerRef, ro
     </table>
   );
 }
+
+/**
+ * A designed page whose invoice tables hold however many rows the bill has —
+ * the repair-and-products invoice, with a repairs table and a products table.
+ *
+ * The design places each table in a box drawn for a typical bill. A bill with
+ * more rows than that box holds would be clipped, so after layout each table
+ * is measured, its box grows to fit, and everything designed BELOW it (the
+ * products table under the repairs, the totals under both) moves down by the
+ * same amount. Something beside a table, or a background reaching behind it,
+ * stays put. If the page ends up longer than the sheet, the rest prints on
+ * the next one.
+ *
+ * Done straight on the DOM in a layout effect rather than through state: it
+ * then lands in the same commit, before any effect reads the page's outerHTML
+ * to print or file it, so what is stored is always the laid-out page. It is
+ * worked out from the designed positions every time, so it can run again
+ * without moving anything twice.
+ */
+export const ReceiptFlowRender = forwardRef<HTMLDivElement, {
+  elements: ReceiptElement[];
+  data: ReceiptData;
+  rows: Record<TableSource, ReceiptData[]>;
+  widthMm: number;
+  heightMm: number;
+}>(function ReceiptFlowRender({ elements, data, rows, widthMm, heightMm }, ref) {
+  const pageRef = useRef<HTMLDivElement | null>(null);
+  const setRefs = (node: HTMLDivElement | null) => {
+    pageRef.current = node;
+    if (typeof ref === "function") ref(node);
+    else if (ref) ref.current = node;
+  };
+
+  useLayoutEffect(() => {
+    const page = pageRef.current;
+    if (!page) return;
+    const pxPerMm = 96 / 25.4;
+    const boxes = Array.from(page.children) as HTMLElement[];
+    const growth = boxes
+      .filter(b => b.dataset.table === "1")
+      .map(b => {
+        const h = Number(b.dataset.h);
+        const need = ((b.firstElementChild as HTMLElement | null)?.offsetHeight ?? 0) / pxPerMm;
+        return { box: b, bottom: Number(b.dataset.y) + h, extra: Math.max(0, need - h) };
+      });
+    let bottom = heightMm;
+    for (const b of boxes) {
+      const y = Number(b.dataset.y);
+      const h = Number(b.dataset.h);
+      // Half a millimetre of slack, so a box drawn touching the table's
+      // bottom edge still counts as below it.
+      const shift = growth.reduce((s, g) => (g.box !== b && g.bottom <= y + 0.5 ? s + g.extra : s), 0);
+      const own = growth.find(g => g.box === b)?.extra ?? 0;
+      b.style.top = mm(y + shift);
+      b.style.height = mm(h + own);
+      bottom = Math.max(bottom, y + shift + h + own);
+    }
+    page.style.height = mm(bottom);
+  });
+
+  return (
+    <div
+      ref={setRefs}
+      style={{ position: "relative", width: mm(widthMm), height: mm(heightMm), background: "#fff", overflow: "hidden", boxSizing: "border-box" }}
+    >
+      {elements.map(el => (
+        <div
+          key={el.id}
+          data-y={el.y}
+          data-h={el.h}
+          data-table={el.type === "invoiceTable" ? "1" : undefined}
+          style={{ position: "absolute", left: mm(el.x), top: mm(el.y), width: mm(el.w), height: mm(el.h), overflow: "hidden", boxSizing: "border-box" }}
+        >
+          <ElementBody el={el} data={data} tableRowsBySource={rows} />
+        </div>
+      ))}
+    </div>
+  );
+});

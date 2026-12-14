@@ -11,6 +11,7 @@ import { SHOP_DETAILS } from "@/lib/shop";
 import {
   blankReceiptElement, clampReceiptElement, copyReceiptElements, RECEIPT_TOKENS,
   INVOICE_COLUMNS, invoiceColumns, ACCESSORY_INVOICE_COLUMNS,
+  COMBINED_REPAIR_COLUMNS, COMBINED_PRODUCT_COLUMNS, type TableSource,
   type ReceiptElement, type ReceiptElementType, type ReceiptData, type TemplateKind,
   type InvoiceColumn, type RepeatScope,
 } from "@/lib/repair/receiptElements";
@@ -67,6 +68,27 @@ const ACCESSORY_SAMPLE_ROWS: ReceiptData[] = [
   warranty: r.warranty, qty: r.qty, estimate: r.price, lineTotal: r.total, discount: "0",
 }));
 
+/** A repair-and-products bill: one repair, two products. */
+const COMBINED_SAMPLE: ReceiptData = {
+  ...SAMPLE,
+  invoiceNo: "INV-01025", jobId: "RM-016", advance: "1,000", discount: "0",
+  repairTotal: "8,000", productsTotal: "2,200", finalBill: "10,200", subtotal: "10,200", total: "10,200", lineTotal: "10,200",
+  received: "9,200", paidAmount: "10,200", dueAmount: "0", dueAfterPayment: "0", paymentType: "CASH / FULL", itemCount: "3",
+};
+const COMBINED_SAMPLE_ROWS: Record<TableSource, ReceiptData[]> = {
+  repairs: [{
+    ...COMBINED_SAMPLE, itemType: "Repair", itemName: "RM-016 Xiaomi Redmi 9C", qty: "1",
+    advance: "1,000", estimate: "8,000", discount: "0", lineTotal: "8,000", warranty: "3 MONTHS WARRANTY",
+  }],
+  products: [
+    { name: "Tempered Glass — Redmi 9C", code: "ACC-0087", qty: "2", price: "750", total: "1,500" },
+    { name: "Silicone Back Cover — Redmi 9C", code: "ACC-0213", qty: "1", price: "700", total: "700" },
+  ].map(r => ({
+    ...COMBINED_SAMPLE, jobId: "", device: "", imei: "", warranty: "", itemType: "Accessory",
+    itemName: r.name, itemCode: r.code, qty: r.qty, estimate: r.price, discount: "0", lineTotal: r.total,
+  })),
+};
+
 /** Another template whose design can be copied onto this one — receipt and
  *  invoice alike, since reusing one document's logo/header arrangement on
  *  the other is exactly the point. */
@@ -112,6 +134,14 @@ export default function ReceiptCanvas({ elements, onChange, widthMm, heightMm, k
     // An accessory invoice lists products, not a repair job — start its table
     // on item columns instead of the repair invoice's ten.
     if (blank.type === "invoiceTable" && kind === "accessoryInvoice") blank.columns = ACCESSORY_INVOICE_COLUMNS;
+    // A repair + products bill has two tables: the first one added lists the
+    // repairs, the next the products, each with its own starting columns.
+    if (blank.type === "invoiceTable" && kind === "combinedInvoice") {
+      const hasRepairs = elements.some(e => e.type === "invoiceTable" && (e.rowsFrom ?? "repairs") === "repairs");
+      blank.rowsFrom = hasRepairs ? "products" : "repairs";
+      blank.columns = hasRepairs ? COMBINED_PRODUCT_COLUMNS : COMBINED_REPAIR_COLUMNS;
+      if (hasRepairs) blank.y = Math.min(page.h - blank.h, 40);
+    }
     const el = clampReceiptElement(blank, page);
     onChange([...elements, el]);
     setSelectedId(el.id);
@@ -296,8 +326,9 @@ export default function ReceiptCanvas({ elements, onChange, widthMm, heightMm, k
             <div style={{ position: "absolute", inset: 0, pointerEvents: "none" }}>
               <ReceiptRender
                 elements={elements}
-                data={kind === "accessoryInvoice" ? ACCESSORY_SAMPLE : SAMPLE}
+                data={kind === "accessoryInvoice" ? ACCESSORY_SAMPLE : kind === "combinedInvoice" ? COMBINED_SAMPLE : SAMPLE}
                 tableRows={kind === "accessoryInvoice" ? ACCESSORY_SAMPLE_ROWS : undefined}
+                tableRowsBySource={kind === "combinedInvoice" ? COMBINED_SAMPLE_ROWS : undefined}
                 widthMm={widthMm}
                 heightMm={heightMm}
                 scale={PX_PER_MM / (96 / 25.4)}
@@ -358,7 +389,7 @@ export default function ReceiptCanvas({ elements, onChange, widthMm, heightMm, k
                       onClick={() => setSelectedId(el.id)}
                       style={{ textAlign: "left", padding: "6px 9px", borderRadius: 7, fontSize: 11.5, fontFamily: ff, cursor: "pointer", background: "var(--bg-card)", border: "1px solid var(--border)", color: "var(--text-secondary)" }}
                     >
-                      {i + 1}. {el.type === "text" ? `“${el.text.slice(0, 18)}”` : el.type === "invoiceTable" ? "Invoice Table" : el.type === "shape" ? el.shape : el.type}
+                      {i + 1}. {el.type === "text" ? `“${el.text.slice(0, 18)}”` : el.type === "invoiceTable" ? (kind === "combinedInvoice" ? ((el.rowsFrom ?? "repairs") === "repairs" ? "Repairs Table" : "Products Table") : "Invoice Table") : el.type === "shape" ? el.shape : el.type}
                     </button>
                   ))}
                 </div>
@@ -631,6 +662,26 @@ export default function ReceiptCanvas({ elements, onChange, widthMm, heightMm, k
 
               {selected.type === "invoiceTable" && (
                 <>
+                  {kind === "combinedInvoice" && (
+                    <Field label="Rows from">
+                      <select
+                        value={selected.rowsFrom ?? "repairs"}
+                        onChange={e => {
+                          const rowsFrom = e.target.value as TableSource;
+                          // Swap to that list's own starting columns: a Job No. column
+                          // on the products table would print a dash on every row.
+                          update(selected.id, { rowsFrom, columns: rowsFrom === "repairs" ? COMBINED_REPAIR_COLUMNS : COMBINED_PRODUCT_COLUMNS });
+                        }}
+                        style={{ width: "100%", background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 7, padding: "7px 9px", fontSize: 12, color: "var(--text-primary)", fontFamily: ff, outline: "none", cursor: "pointer" }}
+                      >
+                        <option value="repairs">Repairs (one row per job)</option>
+                        <option value="products">Products (one row per item sold)</option>
+                      </select>
+                      <p style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: ff, lineHeight: 1.5, marginTop: 5 }}>
+                        The table grows to fit the bill&apos;s rows, and anything drawn below it moves down to make room.
+                      </p>
+                    </Field>
+                  )}
                   <Field label="Header background">
                     <input type="color" value={selected.headerBg} onChange={e => update(selected.id, { headerBg: e.target.value })} style={{ width: "100%", height: 30, background: "none", border: "1px solid var(--border)", borderRadius: 7, cursor: "pointer" }} />
                   </Field>

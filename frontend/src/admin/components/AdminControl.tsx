@@ -1142,7 +1142,7 @@ function BarcodeManager() {
   const [section, setSection] = useState<LabelSection>("repair");
   const [sub, setSub] = useState<"labels" | "receipts">("labels");
   const [repairSide, setRepairSide] = useState<RepairAudience>("internal");
-  const [repairDoc, setRepairDoc] = useState<"receipt" | "issue" | "dealerInvoice">("receipt");
+  const [repairDoc, setRepairDoc] = useState<"receipt" | "issue" | "dealerInvoice" | "combinedInvoice">("receipt");
 
   const { templates, loading, error, configured, reload } = useBarcodeTemplates();
 
@@ -1211,6 +1211,7 @@ function BarcodeManager() {
             {tab(repairDoc === "receipt", "Job Receipt", () => setRepairDoc("receipt"))}
             {tab(repairDoc === "issue", "Job Issue Invoice", () => setRepairDoc("issue"))}
             {tab(repairDoc === "dealerInvoice", "Dealer Invoice", () => setRepairDoc("dealerInvoice"))}
+            {tab(repairDoc === "combinedInvoice", "Repair + Products Invoice", () => setRepairDoc("combinedInvoice"))}
           </>)}
           <ReceiptTemplateManager key={repairDoc} kind={repairDoc} />
         </>

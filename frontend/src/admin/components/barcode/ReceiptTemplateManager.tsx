@@ -44,6 +44,7 @@ const BLANK_BY_KIND: Record<TemplateKind, Draft> = {
   issue: { name: "", kind: "issue", pageWidthMm: 180, pageHeightMm: 267, elements: [] },
   dealerInvoice: { name: "", kind: "dealerInvoice", pageWidthMm: 210, pageHeightMm: 148, elements: [] },
   accessoryInvoice: { name: "", kind: "accessoryInvoice", pageWidthMm: 210, pageHeightMm: 148, elements: [] },
+  combinedInvoice: { name: "", kind: "combinedInvoice", pageWidthMm: 210, pageHeightMm: 148, elements: [] },
 };
 
 const COPY: Record<TemplateKind, {
@@ -89,6 +90,17 @@ const COPY: Record<TemplateKind, {
     pageNote: "A5 landscape prints at 210 × 148mm with no page margin — the design has to fill that itself, and a long bill spans more than one sheet.",
     migrationFile: "20261104000090_accessory_invoice_templates.sql",
   },
+  combinedInvoice: {
+    title: "Repair + Products Invoice Templates",
+    listEmpty: "No repair + products invoice templates yet — click New Template to design one.",
+    description: "Design the bill printed when one of our own customers pays for a repair and buys products on the same "
+      + "invoice. Add two Invoice Tables and set one to list the Repairs and the other the Products, then the totals "
+      + "({{repairTotal}}, {{productsTotal}}, {{finalBill}}, {{paidAmount}}, {{dueAmount}}). A table grows to fit however many "
+      + "rows the bill has, and everything drawn below it moves down with it — so put the products table and the totals "
+      + "underneath. An empty design (no elements added yet) keeps printing the plain built-in two-table invoice.",
+    pageNote: "A5 landscape prints at 210 × 148mm with no page margin. A bill too long for one sheet carries on to the next.",
+    migrationFile: "20261204000100_combined_invoice_templates.sql",
+  },
 };
 
 /**
@@ -119,7 +131,9 @@ export default function ReceiptTemplateManager({ kind }: { kind: TemplateKind })
     return () => { active = false; };
   }, [templates]);
   const copySources: ReceiptDesignSource[] = allTemplates
-    .filter(t => t.elements.length > 0 && t.id !== selectedId)
+    // A design of a kind this version does not know (saved by a newer one)
+    // is skipped rather than crashing the whole designer on its missing label.
+    .filter(t => t.elements.length > 0 && t.id !== selectedId && !!COPY[t.kind])
     .map(t => ({
       id: t.id, name: t.name, kindLabel: COPY[t.kind].title,
       widthMm: t.pageWidthMm, heightMm: t.pageHeightMm, elements: t.elements,
@@ -195,7 +209,7 @@ export default function ReceiptTemplateManager({ kind }: { kind: TemplateKind })
     try {
       await setDefaultReceiptTemplate(selected.id);
       await reload();
-      toast.dialog("success", "Default set", `${selected.name} is now what prints ${kind === "receipt" ? "on job intake" : kind === "issue" ? "on job issue" : kind === "dealerInvoice" ? "on a dealer invoice" : "on an accessory sale"}.`);
+      toast.dialog("success", "Default set", `${selected.name} is now what prints ${kind === "receipt" ? "on job intake" : kind === "issue" ? "on job issue" : kind === "dealerInvoice" ? "on a dealer invoice" : kind === "combinedInvoice" ? "on a repair + products bill" : "on an accessory sale"}.`);
     } catch (e) {
       toast.dialog("error", "Could not set default", e instanceof Error ? e.message : String(e));
     } finally {

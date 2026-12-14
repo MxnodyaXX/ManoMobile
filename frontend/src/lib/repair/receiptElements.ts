@@ -11,10 +11,15 @@ import { DEFAULT_FONT_FAMILY } from "@/lib/fonts";
  * code and two different priced tables (one per document kind).
  */
 
-export type TemplateKind = "receipt" | "issue" | "dealerInvoice" | "accessoryInvoice";
+export type TemplateKind = "receipt" | "issue" | "dealerInvoice" | "accessoryInvoice" | "combinedInvoice";
 
-/** The three repair documents — what a repair-only token or column is offered on. */
-const REPAIR_KINDS: TemplateKind[] = ["receipt", "issue", "dealerInvoice"];
+/** Which list an invoice table prints on a combinedInvoice: the repairs, or the
+ *  products sold on the same bill. Every other kind has only one list. */
+export type TableSource = "repairs" | "products";
+
+/** The repair documents — what a repair-only token or column is offered on.
+ *  combinedInvoice is a repair bill that also lists products, so it is one. */
+const REPAIR_KINDS: TemplateKind[] = ["receipt", "issue", "dealerInvoice", "combinedInvoice"];
 
 export type ReceiptElementType = "text" | "image" | "line" | "shape" | "qr" | "table" | "invoiceTable";
 
@@ -141,6 +146,8 @@ export interface ReceiptInvoiceTableElement extends BaseElement {
    * that had already approved its invoice.
    */
   columns?: InvoiceColumn[];
+  /** combinedInvoice only: which list this table prints. Absent = repairs. */
+  rowsFrom?: TableSource;
 }
 
 export interface InvoiceColumn {
@@ -179,8 +186,8 @@ export const INVOICE_COLUMNS: {
   // back to what it has always printed; an accessory invoice's rows set them.
   { id: "itemType",    label: "Item Type",     align: "left",  value: d => d.itemType ?? "Repair" },
   { id: "itemName",    label: "Item Name",     align: "left",  value: d => d.itemName ?? `${d.jobId} ${d.device}`.trim() },
-  { id: "itemCode",    label: "Item Code",     align: "left",  value: d => d.itemCode, kind: ["accessoryInvoice"] },
-  { id: "category",    label: "Category",      align: "left",  value: d => d.category, kind: ["accessoryInvoice"] },
+  { id: "itemCode",    label: "Item Code",     align: "left",  value: d => d.itemCode, kind: ["accessoryInvoice", "combinedInvoice"] },
+  { id: "category",    label: "Category",      align: "left",  value: d => d.category, kind: ["accessoryInvoice", "combinedInvoice"] },
   { id: "jobId",       label: "Job No.",       align: "left",  value: d => d.jobId, kind: REPAIR_KINDS },
   { id: "device",      label: "Device",        align: "left",  value: d => d.device, kind: REPAIR_KINDS },
   { id: "modelNumber", label: "Model No.",     align: "left",  value: d => d.modelNumber, kind: REPAIR_KINDS },
@@ -234,6 +241,27 @@ export const ACCESSORY_INVOICE_COLUMNS: InvoiceColumn[] = [
   { id: "qty",       label: "Qty",        width: 7 },
   { id: "estimate",  label: "Unit Price", width: 13 },
   { id: "lineTotal", label: "Amount",     width: 14 },
+];
+
+/** A repair-and-products bill's two tables, as each starts out. */
+export const COMBINED_REPAIR_COLUMNS: InvoiceColumn[] = [
+  { id: "index",     label: "No.",        width: 6 },
+  { id: "jobId",     label: "Job No.",    width: 11 },
+  { id: "device",    label: "Device",     width: 20 },
+  { id: "imei",      label: "IMEI",       width: 16 },
+  { id: "warranty",  label: "Warranty",   width: 14 },
+  { id: "estimate",  label: "Price",      width: 11 },
+  { id: "discount",  label: "Discount",   width: 10 },
+  { id: "lineTotal", label: "Line Total", width: 12 },
+];
+export const COMBINED_PRODUCT_COLUMNS: InvoiceColumn[] = [
+  { id: "index",     label: "No.",        width: 6 },
+  { id: "itemName",  label: "Item",       width: 36 },
+  { id: "itemCode",  label: "Code",       width: 12 },
+  { id: "qty",       label: "Qty",        width: 7 },
+  { id: "estimate",  label: "Unit Price", width: 13 },
+  { id: "discount",  label: "Discount",   width: 12 },
+  { id: "lineTotal", label: "Line Total", width: 14 },
 ];
 
 /**
@@ -336,6 +364,13 @@ export interface ReceiptData {
   received?: string;
   change?: string;
   itemCount?: string;
+  // ── Repair + products invoice only ──
+  /** The repairs' lines added up, after their own discounts. */
+  repairTotal?: string;
+  /** The products' lines added up, after their own discounts. */
+  productsTotal?: string;
+  /** The final bill: repairs + products, less any invoice-wide discount. */
+  finalBill?: string;
 }
 
 export const RECEIPT_TOKENS: { token: string; label: string; kind?: TemplateKind[] }[] = [
@@ -364,9 +399,9 @@ export const RECEIPT_TOKENS: { token: string; label: string; kind?: TemplateKind
   { token: "{{bankName}}",           label: "Bank name" },
   { token: "{{bankAccountNumber}}",  label: "Bank account number" },
   { token: "{{bankAccountHolder}}",  label: "Bank account holder" },
-  { token: "{{invoiceNo}}",     label: "Invoice number", kind: ["issue", "dealerInvoice", "accessoryInvoice"] },
-  { token: "{{nic}}",           label: "Customer NIC", kind: ["issue", "accessoryInvoice"] },
-  { token: "{{email}}",         label: "Customer email", kind: ["issue", "accessoryInvoice"] },
+  { token: "{{invoiceNo}}",     label: "Invoice number", kind: ["issue", "dealerInvoice", "accessoryInvoice", "combinedInvoice"] },
+  { token: "{{nic}}",           label: "Customer NIC", kind: ["issue", "accessoryInvoice", "combinedInvoice"] },
+  { token: "{{email}}",         label: "Customer email", kind: ["issue", "accessoryInvoice", "combinedInvoice"] },
   { token: "{{warranty}}",      label: "Warranty terms", kind: ["issue", "dealerInvoice"] },
   { token: "{{completionDate}}",    label: "Date of completion", kind: ["issue", "dealerInvoice"] },
   { token: "{{finalAmount}}",       label: "Final amount", kind: ["issue", "dealerInvoice"] },
@@ -374,20 +409,23 @@ export const RECEIPT_TOKENS: { token: string; label: string; kind?: TemplateKind
   { token: "{{warrantyPeriod}}",    label: "Warranty period (parts/labour)", kind: ["issue", "dealerInvoice"] },
   { token: "{{balanceDue}}",        label: "Due amount (before discount)", kind: ["issue", "dealerInvoice"] },
   { token: "{{amountToBePaid}}",    label: "Amount to be paid (after discount)", kind: ["issue", "dealerInvoice"] },
-  { token: "{{discount}}",      label: "Discount", kind: ["issue", "dealerInvoice", "accessoryInvoice"] },
+  { token: "{{discount}}",      label: "Discount", kind: ["issue", "dealerInvoice", "accessoryInvoice", "combinedInvoice"] },
   { token: "{{lineTotal}}",     label: "Line total (after discount)", kind: ["issue", "dealerInvoice"] },
-  { token: "{{paidAmount}}",    label: "Paid amount", kind: ["issue", "dealerInvoice"] },
+  { token: "{{paidAmount}}",    label: "Paid amount", kind: ["issue", "dealerInvoice", "combinedInvoice"] },
   { token: "{{dueAfterPayment}}",   label: "Due after payment", kind: ["issue", "dealerInvoice"] },
-  { token: "{{dueAmount}}",     label: "Balance due", kind: ["issue", "dealerInvoice"] },
-  { token: "{{paymentType}}",   label: "Payment type (CASH / CREDIT)", kind: ["issue", "accessoryInvoice"] },
-  { token: "{{adminApprover}}", label: "Credit approved by", kind: ["issue"] },
+  { token: "{{dueAmount}}",     label: "Balance due", kind: ["issue", "dealerInvoice", "combinedInvoice"] },
+  { token: "{{paymentType}}",   label: "Payment type (CASH / CREDIT)", kind: ["issue", "accessoryInvoice", "combinedInvoice"] },
+  { token: "{{adminApprover}}", label: "Credit approved by", kind: ["issue", "combinedInvoice"] },
   { token: "{{dealerName}}",    label: "Dealer name", kind: ["dealerInvoice"] },
   { token: "{{dealerAddress}}", label: "Dealer address", kind: ["dealerInvoice"] },
   { token: "{{dealerContact}}", label: "Dealer contact", kind: ["dealerInvoice"] },
-  { token: "{{itemCount}}",     label: "Number of items", kind: ["accessoryInvoice"] },
-  { token: "{{subtotal}}",      label: "Subtotal (before discount)", kind: ["accessoryInvoice"] },
-  { token: "{{total}}",         label: "Total", kind: ["accessoryInvoice"] },
-  { token: "{{received}}",      label: "Cash received", kind: ["accessoryInvoice"] },
+  { token: "{{itemCount}}",     label: "Number of items", kind: ["accessoryInvoice", "combinedInvoice"] },
+  { token: "{{subtotal}}",      label: "Subtotal (before discount)", kind: ["accessoryInvoice", "combinedInvoice"] },
+  { token: "{{total}}",         label: "Total", kind: ["accessoryInvoice", "combinedInvoice"] },
+  { token: "{{received}}",      label: "Cash received", kind: ["accessoryInvoice", "combinedInvoice"] },
+  { token: "{{repairTotal}}",   label: "Repairs total", kind: ["combinedInvoice"] },
+  { token: "{{productsTotal}}", label: "Products total", kind: ["combinedInvoice"] },
+  { token: "{{finalBill}}",     label: "Final bill (repairs + products)", kind: ["combinedInvoice"] },
   { token: "{{change}}",        label: "Change given", kind: ["accessoryInvoice"] },
 ];
 
