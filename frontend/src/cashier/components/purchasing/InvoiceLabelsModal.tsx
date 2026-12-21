@@ -16,28 +16,52 @@ import { Btn, Modal, Rs, input } from "./ui";
 const MAX_COPIES = 1000;
 type Kind = LabelRow["kind"];
 
+/** Every label a delivery needs, from its invoice. */
+export default function InvoiceLabelsModal({ detail, onClose }: { detail: InvoiceDetail; onClose: () => void }) {
+  const { products } = useAccessories();
+  const { parts } = useParts();
+  const rows = useMemo(() => buildLabelRows(detail.items, products, parts), [detail.items, products, parts]);
+  const missing = detail.items.some(i => i.productId || i.partId) && rows.length === 0;
+  return (
+    <PrintLabelsModal
+      title={`Print labels · ${detail.invoice.invoiceNo}`}
+      rows={rows}
+      qtyNote="on this invoice"
+      emptyText={missing ? "Still loading these items. Close this and try again in a moment." : "This invoice has no items to label yet."}
+      onClose={onClose}
+    />
+  );
+}
+
 /**
- * Every label a delivery needs, from its invoice.
+ * Labels for many items in one go.
  *
  * Accessories and repair parts print as separate jobs: their labels are different
  * sizes on different rolls, and one print job can only have one page size. Each
  * label is drawn off-screen once, one at a time, and repeated for its copies, so
  * time goes with how many different items there are, not how many labels.
  */
-export default function InvoiceLabelsModal({ detail, onClose }: { detail: InvoiceDetail; onClose: () => void }) {
-  const { products } = useAccessories();
-  const { parts } = useParts();
+export function PrintLabelsModal({ title, rows, qtyNote, emptyText, startOff, onPrinted, onClose }: {
+  title: string;
+  rows: LabelRow[];
+  /** Follows each row's quantity, e.g. "on this invoice". */
+  qtyNote: string;
+  emptyText: string;
+  /** Rows to start unticked, by key: ones already printed. */
+  startOff?: Iterable<string>;
+  /** The keys just sent to the printer. */
+  onPrinted?: (keys: string[]) => void;
+  onClose: () => void;
+}) {
   const toast = useToast();
-  const rows = useMemo(() => buildLabelRows(detail.items, products, parts), [detail.items, products, parts]);
-  const missing = detail.items.filter(i => i.productId || i.partId).length > 0 && rows.length === 0;
 
   const [copies, setCopies] = useState<Record<string, number>>(() => Object.fromEntries(rows.map(r => [r.key, r.qty])));
-  const [off, setOff] = useState<Set<string>>(new Set());
+  const [off, setOff] = useState<Set<string>>(() => new Set(startOff));
   const [printCode, setPrintCode] = useState<Record<string, string>>({});
   const [queue, setQueue] = useState<LabelRow[] | null>(null);
   const [done, setDone] = useState(0);
   const [jobSize, setJobSize] = useState(0);
-  const collected = useRef<{ html: string; w: number; h: number; n: number }[]>([]);
+  const collected = useRef<{ key: string; html: string; w: number; h: number; n: number }[]>([]);
 
   // A row added by a reload after opening starts at its own quantity.
   const countOf = (r: LabelRow) => copies[r.key] ?? r.qty;
@@ -65,7 +89,7 @@ export default function InvoiceLabelsModal({ detail, onClose }: { detail: Invoic
   // render sees is the one that label belongs to.
   const handleReady = (html: string, w: number, h: number) => {
     const q = queue ?? [];
-    if (q[0]) collected.current.push({ html, w, h, n: countOf(q[0]) });
+    if (q[0]) collected.current.push({ key: q[0].key, html, w, h, n: countOf(q[0]) });
     setDone(d => d + 1);
     const rest = q.slice(1);
     if (rest.length > 0) { setQueue(rest); return; }
@@ -74,6 +98,7 @@ export default function InvoiceLabelsModal({ detail, onClose }: { detail: Invoic
       const htmls = items.flatMap(i => Array.from({ length: i.n }, () => i.html));
       printLabelsNode(htmls, items[0].w, items[0].h);
       toast.success(`Printing ${htmls.length} label${htmls.length === 1 ? "" : "s"}`);
+      onPrinted?.(items.map(i => i.key));
     }
     setQueue(null);
   };
@@ -92,7 +117,7 @@ export default function InvoiceLabelsModal({ detail, onClose }: { detail: Invoic
         <div onClick={() => toggle(r.key)} style={{ flex: 1, minWidth: 0, cursor: "pointer" }}>
           <div style={{ fontSize: 12.5, fontWeight: 600, color: "var(--text-primary)", overflowWrap: "anywhere" }}>{r.name}</div>
           <div style={{ fontSize: 11, color: "var(--text-muted)", overflowWrap: "anywhere" }}>
-            <span style={{ fontFamily: "monospace" }}>{r.code}</span> · {r.qty} on this invoice{r.hasBoxBarcode ? " · box has a barcode" : ""}
+            <span style={{ fontFamily: "monospace" }}>{r.code}</span> · {r.qty} {qtyNote}{r.hasBoxBarcode ? " · box has a barcode" : ""}
           </div>
         </div>
         {optionsOf(r).length > 1 && (
@@ -132,7 +157,7 @@ export default function InvoiceLabelsModal({ detail, onClose }: { detail: Invoic
   return (
     <>
       <Modal
-        title={`Print labels · ${detail.invoice.invoiceNo}`}
+        title={title}
         subtitle="Each item starts with one label per piece. Change a number, or untick what doesn't need labels."
         onClose={onClose}
         width={640}
@@ -161,7 +186,7 @@ export default function InvoiceLabelsModal({ detail, onClose }: { detail: Invoic
           </div>
         ) : rows.length === 0 ? (
           <p style={{ fontSize: 13, color: "var(--text-muted)" }}>
-            {missing ? "Still loading these items. Close this and try again in a moment." : "This invoice has no items to label yet."}
+            {emptyText}
           </p>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>

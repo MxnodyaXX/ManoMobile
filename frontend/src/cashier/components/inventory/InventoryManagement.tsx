@@ -6,9 +6,11 @@ import {
   Smartphone, Package, AlertTriangle, XCircle,
   Plus, Search, Edit2, Trash2, X, Check,
   BarChart3, ArrowUpCircle, ArrowDownCircle, Sliders,
-  ChevronDown, ChevronRight, ShieldAlert, ShieldCheck, Truck, Tag, CornerDownRight, Wrench, Layers, Printer, PackagePlus,
+  ChevronDown, ChevronRight, ShieldAlert, ShieldCheck, Truck, Tag, CornerDownRight, Wrench, Layers, Printer, PackagePlus, Copy,
 } from "lucide-react";
 import PurchasingHub from "@/cashier/components/purchasing/PurchasingHub";
+import { PrintLabelsModal } from "@/cashier/components/purchasing/InvoiceLabelsModal";
+import { accessoryLabelRow } from "@/lib/purchasing/labelRows";
 import ProductBatchesModal from "@/cashier/components/purchasing/ProductBatchesModal";
 import DeviceWarrantyField from "./DeviceWarrantyField";
 import { setDevicesWarranty } from "@/lib/inventory/devices";
@@ -26,6 +28,11 @@ import RepairPartsManager from "@/admin/components/inventory/RepairPartsManager"
 import RenameProductsModal from "./RenameProductsModal";
 import { AddOldStockModal, BatchPanel, BatchToggle, useStockBatches } from "@/cashier/components/purchasing/StockBatchRows";
 import { categoryAbbr, nextItemCode } from "@/lib/inventory/itemCode";
+import { fetchAccessoryProducts } from "@/lib/inventory/accessories";
+import {
+  blankBulkRow, bulkRowProblems, resolveBulkRows,
+  type BulkField, type BulkProductDefaults, type BulkProductRow, type ResolvedBulkRow,
+} from "@/lib/inventory/bulkProducts";
 import { accessoryBarcodeOptions, pickBarcode } from "@/lib/inventory/accessoryScan";
 import { buildProductName, readExistingName, suggestProductName, variantOf } from "@/lib/inventory/productName";
 
@@ -2064,6 +2071,428 @@ function AddEditProductModal({ product, existingProducts, onSave, onClose }: {
   );
 }
 
+// ─── Bulk Add Products Modal ──────────────────────────────────────────────────
+
+const BULK_PRODUCT_ROWS = 5;
+
+const bulkCell: React.CSSProperties = { ...inputStyle, padding: "7px 8px", fontSize: 12.5, borderRadius: 6 };
+const bulkTh: React.CSSProperties = {
+  padding: "8px 5px", textAlign: "left", fontSize: 10, fontWeight: 700, color: "var(--text-muted)",
+  textTransform: "uppercase", letterSpacing: "0.04em", whiteSpace: "nowrap",
+  position: "sticky", top: 0, zIndex: 1, background: "var(--bg-card)", borderBottom: "1px solid var(--border)",
+};
+const bulkTd: React.CSSProperties = { padding: "4px 5px", verticalAlign: "top" };
+
+/**
+ * Many products of one category at once, a row each. Made for typing in stock
+ * the shop already had: the category is picked once, and a brand or supplier
+ * set at the top covers every row that doesn't choose its own.
+ *
+ * Stays open after saving, so the next category can follow straight on.
+ */
+function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, onClose }: {
+  existingProducts: AccessoryProduct[];
+  saveProduct: (p: AccessoryProduct) => Promise<AccessoryProduct>;
+  reloadProducts: () => Promise<void>;
+  onClose: () => void;
+}) {
+  const { brands, categories, subcategories, suppliers } = useInventory();
+  const [defaults, setDefaults] = useState<BulkProductDefaults>(() => ({
+    category: "", subcategory: "", brand: "", supplier: "", minStock: "5", addedDate: new Date().toISOString().slice(0, 10),
+  }));
+  const [rows, setRows] = useState<BulkProductRow[]>(() => Array.from({ length: BULK_PRODUCT_ROWS }, (_, i) => blankBulkRow(i)));
+  const nextKeyRef = useRef(BULK_PRODUCT_ROWS);
+  const tableRef = useRef<HTMLTableElement>(null);
+  const focusRowRef = useRef<number | null>(null);
+  const [approvalReq, setApprovalReq] = useState<ApprovalRequest | null>(null);
+  const [anyMismatch, setAnyMismatch] = useState(false);
+  const [showProblems, setShowProblems] = useState(false);
+  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
+  const saving = progress !== null;
+  // Everything saved since this was opened, for its labels. Printed ones stay
+  // on the list, unticked, in case the printer jams.
+  const [added, setAdded] = useState<AccessoryProduct[]>([]);
+  const [printedKeys, setPrintedKeys] = useState<string[]>([]);
+  const [printing, setPrinting] = useState(false);
+  const labelRows = useMemo(() => added.map(accessoryLabelRow), [added]);
+  const toPrint = labelRows.filter(r => r.qty > 0 && !printedKeys.includes(r.key)).length;
+
+  const category = categories.find(c => c.name === defaults.category);
+  const categorySubs = subcategories.filter(s => s.active && !!category && s.categoryId === category.id).map(s => s.name).sort();
+  const brandOptions = brands
+    .filter(b => b.active && (b.type === "accessory" || b.type === "both")
+      && (!category || b.categoryIds.length === 0 || b.categoryIds.includes(category.id)))
+    .map(b => b.name).sort();
+  const supplierOptions = suppliers.filter(s => s.active).map(s => s.name).sort();
+
+  const takenCodes = useMemo(() => existingProducts.map(p => p.code), [existingProducts]);
+  const resolved = useMemo(() => resolveBulkRows(rows, defaults, takenCodes), [rows, defaults, takenCodes]);
+  const problems = useMemo(
+    () => bulkRowProblems(resolved, takenCodes, categorySubs.length > 0),
+    [resolved, takenCodes, categorySubs.length],
+  );
+  const filledCount = resolved.size;
+
+  // Worth a second look, but not wrong: the shop does keep separate products
+  // for the same item, and unbranded stock often shares a box barcode.
+  const stockNames = useMemo(() => new Map(existingProducts.map(p => [p.name.trim().toLowerCase(), p.code])), [existingProducts]);
+  const warnings = useMemo(() => {
+    const seen = new Map<string, number>();
+    const out = new Map<number, string[]>();
+    rows.forEach((row, i) => {
+      const r = resolved.get(row.key);
+      if (!r) return;
+      const notes: string[] = [];
+      const name = r.name.trim().toLowerCase();
+      const inStock = stockNames.get(name);
+      const earlier = seen.get(name);
+      if (inStock) notes.push(`Already in the list as ${inStock}`);
+      if (earlier !== undefined) notes.push(`Same name as row ${earlier + 1}`);
+      else if (name) seen.set(name, i);
+      if (r.sellingPrice > 0 && r.sellingPrice < r.buyingPrice) notes.push("Selling price is below the buying price");
+      if (r.barcode) {
+        const shared = matchScannedAccessory(existingProducts, r.barcode);
+        if (shared.length > 0) notes.push(`Barcode is also on ${shared.map(p => p.name).join(", ")}`);
+      }
+      if (notes.length > 0) out.set(row.key, notes);
+    });
+    return out;
+  }, [rows, resolved, stockNames, existingProducts]);
+
+  const setDefault = (patch: Partial<BulkProductDefaults>) => { setMessage(null); setDefaults(d => ({ ...d, ...patch })); };
+  const updateRow = (key: number, patch: Partial<BulkProductRow>) => {
+    setMessage(null);
+    setRows(prev => prev.map(r => (r.key === key ? { ...r, ...patch, error: undefined } : r)));
+  };
+
+  function handleCategoryPick(cat: string, sub: string) {
+    if (cat === defaults.category) { setDefault({ subcategory: sub }); return; }
+    // Brands and subcategories belong to a category, so neither carries over.
+    setDefault({ category: cat, subcategory: sub, brand: "" });
+    setRows(prev => prev.map(r => ({ ...r, subcategory: "", brand: "" })));
+  }
+
+  function handleEntityAdded(entityType: ApprovalRequest["entityType"], name: string) {
+    if (entityType === "category") handleCategoryPick(name, "");
+    else if (entityType === "subcategory") setDefault({ subcategory: name });
+    else if (entityType === "brand") setDefault({ brand: name });
+    else setDefault({ supplier: name });
+  }
+
+  function addRows(count: number) {
+    const added = Array.from({ length: count }, () => blankBulkRow(nextKeyRef.current++));
+    focusRowRef.current = added[0].key;
+    setRows(prev => [...prev, ...added]);
+  }
+
+  /** The same item in another colour: everything but the code and barcode. */
+  function copyRow(row: BulkProductRow) {
+    const copy = { ...row, key: nextKeyRef.current++, code: "", barcode: "", error: undefined };
+    focusRowRef.current = copy.key;
+    setRows(prev => prev.flatMap(r => (r.key === row.key ? [r, copy] : [r])));
+  }
+
+  useEffect(() => {
+    if (focusRowRef.current === null) return;
+    tableRef.current?.querySelector<HTMLInputElement>(`[data-bulk-row="${focusRowRef.current}"] input[data-bulk-cell]`)?.focus();
+    focusRowRef.current = null;
+  }, [rows]);
+
+  /** Enter moves on to the next box, and from the last one starts a new row. A
+   *  scanner sends Enter too, so a scanned barcode carries on to the price. */
+  function handleEnter(e: React.KeyboardEvent<HTMLTableElement>) {
+    if (e.key !== "Enter" || !(e.target instanceof HTMLInputElement)) return;
+    e.preventDefault();
+    const cells = Array.from(tableRef.current?.querySelectorAll<HTMLInputElement>("input[data-bulk-cell]") ?? []);
+    const at = cells.indexOf(e.target);
+    if (at < 0) return;
+    if (at === cells.length - 1) addRows(1);
+    else { cells[at + 1].focus(); cells[at + 1].select(); }
+  }
+
+  function requestClose() {
+    if (saving) return;
+    if (filledCount > 0 && !confirm(`Close without saving ${filledCount} product${filledCount === 1 ? "" : "s"}?`)) return;
+    onClose();
+  }
+
+  async function handleSave() {
+    if (saving || anyMismatch) return;
+    if (!defaults.category) { setMessage({ ok: false, text: "Pick the category first." }); return; }
+    if (filledCount === 0) { setMessage({ ok: false, text: "Fill in at least one row." }); return; }
+    if (problems.size > 0) {
+      setShowProblems(true);
+      setMessage({ ok: false, text: `Nothing saved yet. ${problems.size} row${problems.size === 1 ? " needs" : "s need"} fixing, marked in red.` });
+      return;
+    }
+
+    // One at a time and in order, so the codes land as shown. A row leaves the
+    // table as soon as it is saved, so it can never be saved twice.
+    setMessage(null);
+    const batch = [...resolved];
+    const knownIds = new Set(existingProducts.map(p => p.id));
+    const failed: { key: number; row: ResolvedBulkRow; reason: string }[] = [];
+    let saved = 0;
+    setProgress({ done: 0, total: batch.length });
+    for (const [i, [key, row]] of batch.entries()) {
+      try {
+        const { barcode, ...fields } = row;
+        const product = await saveProduct({ ...fields, id: 0, category: defaults.category, addedDate: defaults.addedDate, labelBarcode: "", barcodes: barcode ? [barcode] : [] });
+        setAdded(prev => [...prev, product]);
+        saved++;
+        setRows(prev => prev.filter(r => r.key !== key));
+      } catch (e) {
+        failed.push({ key, row, reason: e instanceof Error ? e.message : String(e) });
+      }
+      setProgress({ done: i + 1, total: batch.length });
+    }
+
+    // A save can fail after the product itself went in (its barcode was refused,
+    // or the connection dropped). Look before leaving such a row to be retried,
+    // or the retry would add it a second time.
+    const partly: string[] = [];
+    if (failed.length > 0) {
+      const now = await fetchAccessoryProducts().catch(() => null);
+      const errors = new Map<number, Partial<BulkProductRow>>();
+      const wentIn = new Set<number>();
+      for (const f of failed) {
+        const code = f.row.code.toLowerCase();
+        const product = now?.find(p => !knownIds.has(p.id) && p.code.toLowerCase() === code && p.name === f.row.name);
+        if (product) {
+          setAdded(prev => [...prev, product]);
+          wentIn.add(f.key);
+          saved++;
+          if (f.row.barcode) partly.push(f.row.code);
+        } else {
+          // Couldn't check: hold the row to this code, so a retry is refused as
+          // a duplicate instead of taking the next code and adding it again.
+          errors.set(f.key, now ? { error: f.reason } : { error: f.reason, code: f.row.code });
+        }
+      }
+      setRows(prev => prev.filter(r => !wentIn.has(r.key)).map(r => (errors.has(r.key) ? { ...r, ...errors.get(r.key) } : r)));
+      failed.splice(0, failed.length, ...failed.filter(f => !wentIn.has(f.key)));
+      await reloadProducts();
+    }
+
+    setProgress(null);
+    const text = [
+      saved > 0 ? `${saved} product${saved === 1 ? "" : "s"} added to ${defaults.category}.` : "",
+      failed.length > 0 ? `${failed.length} could not be saved: see the reason under each row, then save again.` : "",
+      partly.length > 0 ? `Check the box barcode on ${partly.join(", ")}: the product saved, but its barcode may not have.` : "",
+    ].filter(Boolean).join(" ");
+    setMessage({ ok: failed.length === 0 && partly.length === 0, text });
+    if (failed.length === 0) {
+      setShowProblems(false);
+      setRows(Array.from({ length: BULK_PRODUCT_ROWS }, () => blankBulkRow(nextKeyRef.current++)));
+    }
+  }
+
+  const locked = saving || anyMismatch;
+  const border = (key: number, field: BulkField) => (showProblems && problems.get(key)?.[field] ? "#dc2626" : "var(--border)");
+  const picker = (row: BulkProductRow, field: "subcategory" | "brand" | "supplier", options: string[], label: string) => (
+    <select
+      aria-label={label}
+      value={row[field]}
+      onChange={e => updateRow(row.key, { [field]: e.target.value })}
+      style={{ ...bulkCell, cursor: "pointer", borderColor: border(row.key, field), color: row[field] ? "var(--text-primary)" : "var(--text-muted)" }}
+    >
+      <option value="">{defaults[field] || "Select…"}</option>
+      {options.filter(o => o !== defaults[field]).map(o => <option key={o} value={o}>{o}</option>)}
+    </select>
+  );
+  const money = (row: BulkProductRow, field: "buying" | "selling" | "stock" | "minStock", label: string) => (
+    <input
+      aria-label={label}
+      type="number"
+      min={0}
+      data-bulk-cell={field === "minStock" ? undefined : true}
+      value={row[field]}
+      onChange={e => updateRow(row.key, { [field]: e.target.value })}
+      placeholder={field === "minStock" ? defaults.minStock : ""}
+      style={{ ...bulkCell, borderColor: border(row.key, field) }}
+    />
+  );
+  const columns: [string, number][] = [
+    ["", 26],
+    ...(categorySubs.length > 0 ? [["Subcategory", 125] as [string, number]] : []),
+    ["Brand", 120], ["Model", 135], ["Variant", 105], ["Item Name (auto)", 230], ["Code (auto)", 90], ["Box Barcode", 130],
+    ["Buying", 82], ["Selling", 82], ["Stock", 62], ["Min", 56], ["Supplier", 125], ["Insight", 120], ["", 58],
+  ];
+  const tableWidth = columns.reduce((s, [, w]) => s + w, 0);
+  const addButton: React.CSSProperties = {
+    display: "flex", alignItems: "center", gap: 6, padding: "7px 12px", borderRadius: 8, border: "1px dashed var(--border)",
+    background: "transparent", color: "var(--accent)", cursor: locked ? "not-allowed" : "pointer", fontSize: 12.5, fontWeight: 600,
+    fontFamily: "'Plus Jakarta Sans', sans-serif",
+  };
+
+  return createPortal(
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }}>
+      <div role="dialog" aria-label="Bulk add products" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, width: "100%", maxWidth: 1640, height: "94vh", display: "flex", flexDirection: "column", overflow: "hidden", fontFamily: "'Plus Jakarta Sans', sans-serif" }}>
+        <div style={{ padding: "14px 20px", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", justifyContent: "space-between", flexShrink: 0 }}>
+          <div>
+            <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-primary)" }}>Bulk Add Products</div>
+            <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>Pick the category once, then add a row for each product</div>
+          </div>
+          <button onClick={requestClose} aria-label="Close" style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", padding: 4 }}><X size={18} /></button>
+        </div>
+
+        <div style={{ flex: 1, minHeight: 0, overflow: "auto" }}>
+          {/* Set once, used by every row */}
+          <fieldset disabled={saving} style={{ border: "none", margin: 0, padding: "14px 20px 6px", minWidth: 0, position: "sticky", left: 0 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12 }}>
+              <CategoryComboField
+                categories={categories}
+                subcategories={subcategories}
+                category={defaults.category}
+                subcategory={defaults.subcategory}
+                onPick={handleCategoryPick}
+                disabled={anyMismatch}
+                onPromptChange={setAnyMismatch}
+                onNewCategory={v => setApprovalReq({ entityType: "category", newName: v })}
+                onNewSubcategory={(v, parent) => setApprovalReq({ entityType: "subcategory", newName: v, presetCategoryName: parent })}
+              />
+              <ComboField
+                label="Brand for all rows"
+                value={defaults.brand}
+                onChange={v => setDefault({ brand: v })}
+                options={brandOptions}
+                entityType="brand"
+                placeholder="Leave empty if mixed"
+                disabled={anyMismatch || !defaults.category}
+                onPromptChange={setAnyMismatch}
+                onNewRequest={v => setApprovalReq({ entityType: "brand", newName: v, presetCategoryName: defaults.category, suggestedBrandType: "accessory" })}
+              />
+              <ComboField
+                label="Supplier for all rows"
+                value={defaults.supplier}
+                onChange={v => setDefault({ supplier: v })}
+                options={supplierOptions}
+                entityType="supplier"
+                placeholder="Leave empty if mixed"
+                disabled={anyMismatch}
+                onPromptChange={setAnyMismatch}
+                onNewRequest={v => setApprovalReq({ entityType: "supplier", newName: v, presetBrandName: defaults.brand })}
+              />
+              <div>
+                <label style={labelStyle} htmlFor="bulk-min">Min stock for all rows</label>
+                <input id="bulk-min" type="number" min={0} value={defaults.minStock} onChange={e => setDefault({ minStock: e.target.value })} style={inputStyle} />
+              </div>
+              <div>
+                <label style={labelStyle} htmlFor="bulk-date">Date added</label>
+                <input id="bulk-date" type="date" value={defaults.addedDate} onChange={e => { if (e.target.value) setDefault({ addedDate: e.target.value }); }} style={inputStyle} />
+              </div>
+            </div>
+            <div style={{ fontSize: 11.5, color: "var(--text-muted)", margin: "8px 0 0" }}>
+              {defaults.category
+                ? "Grey text in a row is what's set above. Change it in the row if that product is different. Press Enter to move to the next box."
+                : "Pick a category to start filling the rows."}
+            </div>
+          </fieldset>
+
+          <fieldset disabled={locked || !defaults.category} style={{ border: "none", margin: 0, padding: "0 15px 14px", minWidth: tableWidth + 30, opacity: defaults.category ? 1 : 0.5 }}>
+            <table ref={tableRef} onKeyDown={handleEnter} style={{ width: "100%", minWidth: tableWidth, borderCollapse: "collapse", tableLayout: "fixed" }}>
+              <colgroup>{columns.map(([, w], i) => <col key={i} style={{ width: w }} />)}</colgroup>
+              <thead>
+                <tr>{columns.map(([label], i) => <th key={i} style={bulkTh}>{label}</th>)}</tr>
+              </thead>
+              <tbody>
+                {rows.map((row, i) => {
+                  const r = resolved.get(row.key);
+                  const rowProblems = showProblems ? Object.values(problems.get(row.key) ?? {}) : [];
+                  const notes = [...(row.error ? [row.error] : []), ...rowProblems];
+                  const text = (field: "model" | "variant" | "barcode" | "insight", label: string, placeholder = "") => (
+                    <input
+                      aria-label={`${label}, row ${i + 1}`}
+                      type="text"
+                      data-bulk-cell={field === "insight" ? undefined : true}
+                      value={row[field]}
+                      onChange={e => updateRow(row.key, { [field]: e.target.value })}
+                      placeholder={placeholder}
+                      style={bulkCell}
+                    />
+                  );
+                  return (
+                    <Fragment key={row.key}>
+                      <tr data-bulk-row={row.key}>
+                        <td style={{ ...bulkTd, paddingTop: 12, fontSize: 11.5, color: "var(--text-muted)" }}>{i + 1}</td>
+                        {categorySubs.length > 0 && <td style={bulkTd}>{picker(row, "subcategory", categorySubs, `Subcategory, row ${i + 1}`)}</td>}
+                        <td style={bulkTd}>{picker(row, "brand", brandOptions, `Brand, row ${i + 1}`)}</td>
+                        <td style={bulkTd}>{text("model", "Model", i === 0 ? "e.g. A03s" : "")}</td>
+                        <td style={bulkTd}>{text("variant", "Variant", i === 0 ? "e.g. Black" : "")}</td>
+                        <td style={bulkTd}>
+                          <input aria-label={`Item name, row ${i + 1}`} type="text" title={r?.name} value={row.name || r?.name || ""} onChange={e => updateRow(row.key, { name: e.target.value })} style={{ ...bulkCell, borderColor: border(row.key, "name"), color: row.name ? "var(--text-primary)" : "var(--text-muted)" }} />
+                        </td>
+                        <td style={bulkTd}>
+                          <input aria-label={`Item code, row ${i + 1}`} type="text" value={row.code || r?.code || ""} onChange={e => updateRow(row.key, { code: e.target.value })} style={{ ...bulkCell, borderColor: border(row.key, "code"), color: row.code ? "var(--text-primary)" : "var(--text-muted)" }} />
+                        </td>
+                        <td style={bulkTd}>{text("barcode", "Box barcode", i === 0 ? "Scan" : "")}</td>
+                        <td style={bulkTd}>{money(row, "buying", `Buying price, row ${i + 1}`)}</td>
+                        <td style={bulkTd}>{money(row, "selling", `Selling price, row ${i + 1}`)}</td>
+                        <td style={bulkTd}>{money(row, "stock", `Stock, row ${i + 1}`)}</td>
+                        <td style={bulkTd}>{money(row, "minStock", `Min stock, row ${i + 1}`)}</td>
+                        <td style={bulkTd}>{picker(row, "supplier", supplierOptions, `Supplier, row ${i + 1}`)}</td>
+                        <td style={bulkTd}>{text("insight", "Insight", i === 0 ? "Optional" : "")}</td>
+                        <td style={{ ...bulkTd, whiteSpace: "nowrap", paddingTop: 7 }}>
+                          <button type="button" onClick={() => copyRow(row)} disabled={!r} title="Copy this row" aria-label={`Copy row ${i + 1}`} style={{ background: "none", border: "none", cursor: r ? "pointer" : "default", color: "var(--text-secondary)", padding: 4, opacity: r ? 1 : 0.3 }}><Copy size={14} /></button>
+                          <button type="button" onClick={() => setRows(prev => (prev.length > 1 ? prev.filter(x => x.key !== row.key) : [blankBulkRow(nextKeyRef.current++)]))} title="Remove row" aria-label={`Remove row ${i + 1}`} style={{ background: "none", border: "none", cursor: "pointer", color: "#dc2626", padding: 4 }}><Trash2 size={14} /></button>
+                        </td>
+                      </tr>
+                      {(notes.length > 0 || warnings.has(row.key)) && (
+                        <tr>
+                          <td />
+                          <td colSpan={columns.length - 1} style={{ padding: "0 5px 6px", fontSize: 11.5 }}>
+                            {notes.length > 0 && <span style={{ color: "#dc2626", marginRight: 12 }}>{notes.join(" · ")}</span>}
+                            {warnings.has(row.key) && <span style={{ color: "#d97706" }}>{warnings.get(row.key)!.join(" · ")}</span>}
+                          </td>
+                        </tr>
+                      )}
+                    </Fragment>
+                  );
+                })}
+              </tbody>
+            </table>
+            <div style={{ display: "flex", gap: 8, marginTop: 10, position: "sticky", left: 20, width: "fit-content" }}>
+              <button type="button" onClick={() => addRows(1)} style={addButton}><Plus size={13} /> Add row</button>
+              <button type="button" onClick={() => addRows(10)} style={addButton}><Plus size={13} /> Add 10 rows</button>
+            </div>
+          </fieldset>
+        </div>
+
+        <div style={{ padding: "12px 20px", borderTop: "1px solid var(--border)", display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", flexShrink: 0 }}>
+          <div role="status" style={{ flex: "1 1 260px", fontSize: 12.5, color: message ? (message.ok ? "#16a34a" : "#dc2626") : "var(--text-muted)" }}>
+            {progress ? `Saving ${progress.done} of ${progress.total}… keep this open.` : message?.text ?? ""}
+          </div>
+          <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+            {added.length > 0 && (
+              <button onClick={() => setPrinting(true)} disabled={saving} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", borderRadius: 8, border: "1px solid var(--accent)", background: "transparent", color: "var(--accent)", cursor: saving ? "not-allowed" : "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif", opacity: saving ? 0.5 : 1 }}>
+                <Printer size={14} /> {toPrint > 0 ? `Print labels (${toPrint} item${toPrint === 1 ? "" : "s"})` : "Print labels again"}
+              </button>
+            )}
+            <button onClick={requestClose} disabled={saving} style={{ padding: "9px 20px", borderRadius: 8, border: "1px solid var(--border)", background: "transparent", color: "var(--text-secondary)", cursor: saving ? "not-allowed" : "pointer", fontSize: 13, fontFamily: "'Plus Jakarta Sans', sans-serif" }}>Close</button>
+            <button onClick={() => void handleSave()} disabled={locked} style={{ padding: "9px 20px", borderRadius: 8, border: "none", background: "var(--accent)", color: "var(--accent-fg)", cursor: locked ? "not-allowed" : "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif", opacity: locked ? 0.5 : 1 }}>
+              {saving ? "Saving…" : filledCount > 0 ? `Add ${filledCount} Product${filledCount === 1 ? "" : "s"}` : "Add Products"}
+            </button>
+          </div>
+        </div>
+      </div>
+      {approvalReq && <AdminApprovalModal request={approvalReq} onEntityAdded={handleEntityAdded} onClose={() => setApprovalReq(null)} />}
+      {printing && (
+        <PrintLabelsModal
+          title="Print labels · products just added"
+          rows={labelRows}
+          qtyNote="in stock"
+          emptyText="Nothing added yet."
+          startOff={printedKeys}
+          onPrinted={keys => setPrintedKeys(prev => [...new Set([...prev, ...keys])])}
+          onClose={() => setPrinting(false)}
+        />
+      )}
+    </div>,
+    document.body
+  );
+}
+
 // ─── Stock Adjust Modal ───────────────────────────────────────────────────────
 
 function StockAdjustModal({ product, onSave, onClose }: {
@@ -2998,6 +3427,7 @@ function AccessoriesTab({ accessories, loading, configured, saveProduct, deleteP
   const [labelProduct, setLabelProduct] = useState<AccessoryProduct | null>(null);
   const [batchesProduct, setBatchesProduct] = useState<AccessoryProduct | null>(null);
   const [renaming, setRenaming] = useState(false);
+  const [bulkAdding, setBulkAdding] = useState(false);
   const [oldStockProduct, setOldStockProduct] = useState<AccessoryProduct | null>(null);
   const stockBatches = useStockBatches("accessory");
   const { reload: reloadProducts } = useAccessories();
@@ -3113,6 +3543,9 @@ function AccessoriesTab({ accessories, loading, configured, saveProduct, deleteP
               Tidy Names
             </button>
           )}
+          <button onClick={() => setBulkAdding(true)} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "transparent", color: "var(--text-secondary)", cursor: "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif", whiteSpace: "nowrap" }}>
+            <Layers size={14} /> Bulk Add
+          </button>
           <button onClick={() => setEditProduct("new")} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", borderRadius: 8, border: "none", background: "var(--accent)", color: "#fff", cursor: "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif", whiteSpace: "nowrap" }}>
             <Plus size={14} /> {isMobile ? "Add" : "Add Product"}
           </button>
@@ -3234,6 +3667,14 @@ function AccessoriesTab({ accessories, loading, configured, saveProduct, deleteP
           name={`${deleteTarget.name} (${deleteTarget.code})`}
           onConfirm={() => { if (!busy) void handleDelete(); }}
           onClose={() => setDeleteTarget(null)}
+        />
+      )}
+      {bulkAdding && (
+        <BulkAddProductsModal
+          existingProducts={accessories}
+          saveProduct={saveProduct}
+          reloadProducts={reloadProducts}
+          onClose={() => setBulkAdding(false)}
         />
       )}
       {renaming && <RenameProductsModal products={accessories} onClose={() => setRenaming(false)} />}

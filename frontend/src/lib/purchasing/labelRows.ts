@@ -5,6 +5,11 @@ export type LabelRow =
   | { key: string; kind: "accessory"; name: string; code: string; qty: number; hasBoxBarcode: boolean; product: AccessoryProduct }
   | { key: string; kind: "part"; name: string; code: string; qty: number; hasBoxBarcode: false; part: SparePart };
 
+/** One product's row, a label for each piece in stock. */
+export function accessoryLabelRow(product: AccessoryProduct): LabelRow {
+  return { key: `accessory-${product.id}`, kind: "accessory", name: product.name, code: product.code, qty: product.stock, hasBoxBarcode: product.barcodes.length > 0, product };
+}
+
 interface LabelLine {
   productId: number | null;
   partId: number | null;
