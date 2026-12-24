@@ -107,8 +107,9 @@ export type BulkField = "subcategory" | "brand" | "name" | "code" | "buying" | "
 
 /** What stops each row being saved, by field. Rows with nothing wrong are left out. */
 export function bulkRowProblems(
-  resolved: Map<number, ResolvedBulkRow>, takenCodes: string[], needsSubcategory: boolean,
+  resolved: Map<number, ResolvedBulkRow>, takenCodes: string[], needsSubcategory: boolean, knownBrands?: string[],
 ): Map<number, Partial<Record<BulkField, string>>> {
+  const brandSet = knownBrands && new Set(knownBrands.map(b => b.trim().toLowerCase()));
   const codeKey = (c: string) => c.trim().toLowerCase();
   const taken = new Set(takenCodes.map(codeKey));
   const uses = new Map<string, number>();
@@ -120,6 +121,7 @@ export function bulkRowProblems(
     const e: Partial<Record<BulkField, string>> = {};
     if (needsSubcategory && !r.subcategory) e.subcategory = "Pick a subcategory";
     if (!r.brand) e.brand = "Pick a brand";
+    else if (brandSet && !brandSet.has(r.brand.trim().toLowerCase())) e.brand = unknownBrandText(r.brand);
     if (!r.name) e.name = "Name is missing";
     if (!r.code) e.code = "Code is missing";
     else if (taken.has(codeKey(r.code))) e.code = `Code ${r.code} is already used`;
@@ -132,4 +134,25 @@ export function bulkRowProblems(
     if (Object.keys(e).length > 0) out.set(key, e);
   }
   return out;
+}
+
+export function unknownBrandText(brand: string): string {
+  return `"${brand.trim()}" isn't in the brand list for this category`;
+}
+
+/**
+ * The brand a typed text means: the same name in any case, or else the only
+ * brand starting with it, or else the only one containing it. Null when it
+ * could be more than one, or none.
+ */
+export function matchBrand(text: string, brands: string[]): string | null {
+  const q = text.trim().toLowerCase();
+  if (!q) return null;
+  const exact = brands.find(b => b.toLowerCase() === q);
+  if (exact) return exact;
+  const starts = brands.filter(b => b.toLowerCase().startsWith(q));
+  if (starts.length === 1) return starts[0];
+  if (starts.length > 1) return null;
+  const has = brands.filter(b => b.toLowerCase().includes(q));
+  return has.length === 1 ? has[0] : null;
 }

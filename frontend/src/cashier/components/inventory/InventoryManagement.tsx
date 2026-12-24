@@ -34,7 +34,7 @@ import {
   printedLabelKeys, productIdFromLabelKey, type BulkAddRecord,
 } from "@/lib/inventory/bulkHistory";
 import {
-  blankBulkRow, bulkRowProblems, resolveBulkRows,
+  blankBulkRow, bulkRowProblems, matchBrand, resolveBulkRows, unknownBrandText,
   type BulkField, type BulkProductDefaults, type BulkProductRow, type ResolvedBulkRow,
 } from "@/lib/inventory/bulkProducts";
 import { accessoryBarcodeOptions, pickBarcode } from "@/lib/inventory/accessoryScan";
@@ -2127,17 +2127,19 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
 
   const category = categories.find(c => c.name === defaults.category);
   const categorySubs = subcategories.filter(s => s.active && !!category && s.categoryId === category.id).map(s => s.name).sort();
-  const brandOptions = brands
+  const brandOptions = useMemo(() => brands
     .filter(b => b.active && (b.type === "accessory" || b.type === "both")
       && (!category || b.categoryIds.length === 0 || b.categoryIds.includes(category.id)))
-    .map(b => b.name).sort();
+    .map(b => b.name).sort(), [brands, category]);
   const supplierOptions = suppliers.filter(s => s.active).map(s => s.name).sort();
+  // The row asking for a new brand, so the approved name lands back in it.
+  const brandRowRef = useRef<number | null>(null);
 
   const takenCodes = useMemo(() => existingProducts.map(p => p.code), [existingProducts]);
   const resolved = useMemo(() => resolveBulkRows(rows, defaults, takenCodes), [rows, defaults, takenCodes]);
   const problems = useMemo(
-    () => bulkRowProblems(resolved, takenCodes, categorySubs.length > 0),
-    [resolved, takenCodes, categorySubs.length],
+    () => bulkRowProblems(resolved, takenCodes, categorySubs.length > 0, brandOptions),
+    [resolved, takenCodes, categorySubs.length, brandOptions],
   );
   const filledCount = resolved.size;
 
@@ -2183,7 +2185,12 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
   function handleEntityAdded(entityType: ApprovalRequest["entityType"], name: string) {
     if (entityType === "category") handleCategoryPick(name, "");
     else if (entityType === "subcategory") setDefault({ subcategory: name });
-    else if (entityType === "brand") setDefault({ brand: name });
+    else if (entityType === "brand") {
+      const rowKey = brandRowRef.current;
+      brandRowRef.current = null;
+      if (rowKey !== null) updateRow(rowKey, { brand: name });
+      else setDefault({ brand: name });
+    }
     else setDefault({ supplier: name });
   }
 
@@ -2211,6 +2218,11 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
   function handleEnter(e: React.KeyboardEvent<HTMLTableElement>) {
     if (e.key !== "Enter" || !(e.target instanceof HTMLInputElement)) return;
     e.preventDefault();
+    const brandKey = e.target.dataset.bulkBrand;
+    if (brandKey) {
+      const match = matchBrand(e.target.value, brandOptions);
+      if (match) updateRow(Number(brandKey), { brand: match });
+    }
     const cells = Array.from(tableRef.current?.querySelectorAll<HTMLInputElement>("input[data-bulk-cell]") ?? []);
     const at = cells.indexOf(e.target);
     if (at < 0) return;
@@ -2312,6 +2324,9 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
       setRows(Array.from({ length: BULK_PRODUCT_ROWS }, () => blankBulkRow(nextKeyRef.current++)));
     }
   }
+
+  /** A typed brand that isn't one of this category's brands. */
+  const unknownBrand = (row: BulkProductRow) => !!row.brand.trim() && !brandOptions.some(b => b.toLowerCase() === row.brand.trim().toLowerCase());
 
   const locked = saving || anyMismatch;
   const border = (key: number, field: BulkField) => (showProblems && problems.get(key)?.[field] ? "#dc2626" : "var(--border)");
@@ -2416,6 +2431,7 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
           </fieldset>
 
           <fieldset disabled={locked || !defaults.category} style={{ border: "none", margin: 0, padding: "0 15px 14px", minWidth: tableWidth + 30, opacity: defaults.category ? 1 : 0.5 }}>
+            <datalist id="bulk-brand-options">{brandOptions.map(b => <option key={b} value={b} />)}</datalist>
             <table ref={tableRef} onKeyDown={handleEnter} style={{ width: "100%", minWidth: tableWidth, borderCollapse: "collapse", tableLayout: "fixed" }}>
               <colgroup>{columns.map(([, w], i) => <col key={i} style={{ width: w }} />)}</colgroup>
               <thead>
@@ -2425,7 +2441,8 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
                 {rows.map((row, i) => {
                   const r = resolved.get(row.key);
                   const rowProblems = showProblems ? Object.values(problems.get(row.key) ?? {}) : [];
-                  const notes = [...(row.error ? [row.error] : []), ...rowProblems];
+                  const brandMissing = unknownBrand(row);
+                  const notes = [...(row.error ? [row.error] : []), ...rowProblems.filter(p => !brandMissing || p !== unknownBrandText(row.brand))];
                   const text = (field: "model" | "variant" | "barcode" | "insight", label: string, placeholder = "") => (
                     <input
                       aria-label={`${label}, row ${i + 1}`}
@@ -2442,7 +2459,26 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
                       <tr data-bulk-row={row.key}>
                         <td style={{ ...bulkTd, paddingTop: 12, fontSize: 11.5, color: "var(--text-muted)" }}>{i + 1}</td>
                         {categorySubs.length > 0 && <td style={bulkTd}>{picker(row, "subcategory", categorySubs, `Subcategory, row ${i + 1}`)}</td>}
-                        <td style={bulkTd}>{picker(row, "brand", brandOptions, `Brand, row ${i + 1}`)}</td>
+                        <td style={bulkTd}>
+                          <input
+                            aria-label={`Brand, row ${i + 1}`}
+                            type="text"
+                            list="bulk-brand-options"
+                            autoComplete="off"
+                            data-bulk-brand={row.key}
+                            // In the Enter round only while there's no brand for all rows to fall back on.
+                            data-bulk-cell={defaults.brand ? undefined : true}
+                            value={row.brand}
+                            onChange={e => {
+                              // Typed in full, in any case: take the list's spelling.
+                              const v = e.target.value;
+                              updateRow(row.key, { brand: brandOptions.find(b => b.toLowerCase() === v.trim().toLowerCase()) ?? v });
+                            }}
+                            onBlur={e => { const m = matchBrand(e.target.value, brandOptions); if (m && m !== row.brand) updateRow(row.key, { brand: m }); }}
+                            placeholder={defaults.brand || "Type or pick"}
+                            style={{ ...bulkCell, borderColor: border(row.key, "brand") === "#dc2626" || unknownBrand(row) ? "#dc2626" : "var(--border)" }}
+                          />
+                        </td>
                         <td style={bulkTd}>{text("model", "Model", i === 0 ? "e.g. A03s" : "")}</td>
                         <td style={bulkTd}>{text("variant", "Variant", i === 0 ? "e.g. Black" : "")}</td>
                         <td style={bulkTd}>
@@ -2463,10 +2499,20 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
                           <button type="button" onClick={() => setRows(prev => (prev.length > 1 ? prev.filter(x => x.key !== row.key) : [blankBulkRow(nextKeyRef.current++)]))} title="Remove row" aria-label={`Remove row ${i + 1}`} style={{ background: "none", border: "none", cursor: "pointer", color: "#dc2626", padding: 4 }}><Trash2 size={14} /></button>
                         </td>
                       </tr>
-                      {(notes.length > 0 || warnings.has(row.key)) && (
+                      {(notes.length > 0 || warnings.has(row.key) || brandMissing) && (
                         <tr>
                           <td />
                           <td colSpan={columns.length - 1} style={{ padding: "0 5px 6px", fontSize: 11.5 }}>
+                            {brandMissing && (
+                              <span style={{ color: "#dc2626", marginRight: 12 }}>
+                                {unknownBrandText(row.brand)}.{" "}
+                                <button
+                                  type="button"
+                                  onClick={() => { brandRowRef.current = row.key; setApprovalReq({ entityType: "brand", newName: row.brand.trim(), presetCategoryName: defaults.category, suggestedBrandType: "accessory" }); }}
+                                  style={{ background: "none", border: "none", padding: 0, color: "var(--accent)", fontWeight: 600, fontSize: 11.5, cursor: "pointer", textDecoration: "underline", fontFamily: "inherit" }}
+                                >Add brand</button>
+                              </span>
+                            )}
                             {notes.length > 0 && <span style={{ color: "#dc2626", marginRight: 12 }}>{notes.join(" · ")}</span>}
                             {warnings.has(row.key) && <span style={{ color: "#d97706" }}>{warnings.get(row.key)!.join(" · ")}</span>}
                           </td>
