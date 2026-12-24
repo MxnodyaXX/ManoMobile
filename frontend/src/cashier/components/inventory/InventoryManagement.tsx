@@ -6,7 +6,7 @@ import {
   Smartphone, Package, AlertTriangle, XCircle,
   Plus, Search, Edit2, Trash2, X, Check,
   BarChart3, ArrowUpCircle, ArrowDownCircle, Sliders,
-  ChevronDown, ChevronRight, ShieldAlert, ShieldCheck, Truck, Tag, CornerDownRight, Wrench, Layers, Printer, PackagePlus, Copy,
+  ChevronDown, ChevronRight, ShieldAlert, ShieldCheck, Truck, Tag, CornerDownRight, Wrench, Layers, Printer, PackagePlus, Copy, RefreshCw, History,
 } from "lucide-react";
 import PurchasingHub from "@/cashier/components/purchasing/PurchasingHub";
 import { PrintLabelsModal } from "@/cashier/components/purchasing/InvoiceLabelsModal";
@@ -29,6 +29,10 @@ import RenameProductsModal from "./RenameProductsModal";
 import { AddOldStockModal, BatchPanel, BatchToggle, useStockBatches } from "@/cashier/components/purchasing/StockBatchRows";
 import { categoryAbbr, nextItemCode } from "@/lib/inventory/itemCode";
 import { fetchAccessoryProducts } from "@/lib/inventory/accessories";
+import {
+  addBulkAddItem, bulkAddLabelRows, bulkPrintState, createBulkAdd, fetchBulkAdds, markBulkItemsPrinted,
+  printedLabelKeys, productIdFromLabelKey, type BulkAddRecord,
+} from "@/lib/inventory/bulkHistory";
 import {
   blankBulkRow, bulkRowProblems, resolveBulkRows,
   type BulkField, type BulkProductDefaults, type BulkProductRow, type ResolvedBulkRow,
@@ -2116,6 +2120,9 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
   const [printedKeys, setPrintedKeys] = useState<string[]>([]);
   const [printing, setPrinting] = useState(false);
   const labelRows = useMemo(() => added.map(accessoryLabelRow), [added]);
+  // This session's record in Bulk History, made with the first product saved.
+  const bulkIdRef = useRef<number | null>(null);
+  const [historyError, setHistoryError] = useState("");
   const toPrint = labelRows.filter(r => r.qty > 0 && !printedKeys.includes(r.key)).length;
 
   const category = categories.find(c => c.name === defaults.category);
@@ -2217,6 +2224,22 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
     onClose();
   }
 
+  /** Best effort: the product is in either way, and a miss is said in the message. */
+  async function recordInHistory(product: AccessoryProduct, qty: number) {
+    try {
+      if (bulkIdRef.current === null) bulkIdRef.current = await createBulkAdd();
+      await addBulkAddItem(bulkIdRef.current, product.id, qty);
+    } catch (e) {
+      setHistoryError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function handlePrinted(keys: string[]) {
+    setPrintedKeys(prev => [...new Set([...prev, ...keys])]);
+    const ids = keys.map(productIdFromLabelKey).filter((id): id is number => id !== null);
+    if (bulkIdRef.current !== null) void markBulkItemsPrinted(bulkIdRef.current, ids).catch(() => {});
+  }
+
   async function handleSave() {
     if (saving || anyMismatch) return;
     if (!defaults.category) { setMessage({ ok: false, text: "Pick the category first." }); return; }
@@ -2242,6 +2265,7 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
         setAdded(prev => [...prev, product]);
         saved++;
         setRows(prev => prev.filter(r => r.key !== key));
+        await recordInHistory(product, row.stock);
       } catch (e) {
         failed.push({ key, row, reason: e instanceof Error ? e.message : String(e) });
       }
@@ -2261,6 +2285,7 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
         const product = now?.find(p => !knownIds.has(p.id) && p.code.toLowerCase() === code && p.name === f.row.name);
         if (product) {
           setAdded(prev => [...prev, product]);
+          await recordInHistory(product, f.row.stock);
           wentIn.add(f.key);
           saved++;
           if (f.row.barcode) partly.push(f.row.code);
@@ -2462,6 +2487,12 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
         <div style={{ padding: "12px 20px", borderTop: "1px solid var(--border)", display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap", flexShrink: 0 }}>
           <div role="status" style={{ flex: "1 1 260px", fontSize: 12.5, color: message ? (message.ok ? "#16a34a" : "#dc2626") : "var(--text-muted)" }}>
             {progress ? `Saving ${progress.done} of ${progress.total}… keep this open.` : message?.text ?? ""}
+            {!progress && historyError && (
+              <div style={{ color: "#d97706", marginTop: 2 }}>Products are saved, but Bulk History could not record them ({historyError}). Print their labels from here before closing.</div>
+            )}
+            {!progress && !historyError && added.length > 0 && (
+              <div style={{ color: "var(--text-muted)", marginTop: 2 }}>Saved in Bulk History: labels can be printed later from any machine.</div>
+            )}
           </div>
           <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
             {added.length > 0 && (
@@ -2484,8 +2515,122 @@ function BulkAddProductsModal({ existingProducts, saveProduct, reloadProducts, o
           qtyNote="in stock"
           emptyText="Nothing added yet."
           startOff={printedKeys}
-          onPrinted={keys => setPrintedKeys(prev => [...new Set([...prev, ...keys])])}
+          onPrinted={handlePrinted}
           onClose={() => setPrinting(false)}
+        />
+      )}
+    </div>,
+    document.body
+  );
+}
+
+// ─── Bulk History Modal ───────────────────────────────────────────────────────
+
+const BULK_PRINT_BADGE: Record<ReturnType<typeof bulkPrintState>, { text: string; color: string }> = {
+  none: { text: "Not printed", color: "#d97706" },
+  partly: { text: "Partly printed", color: "#2563eb" },
+  all: { text: "Printed", color: "#16a34a" },
+  nothing: { text: "No stock to label", color: "var(--text-muted)" },
+};
+
+/**
+ * Every Bulk Add session, newest first, so labels for stock typed in on one
+ * machine can be printed on the one the label printer is plugged into.
+ */
+function BulkHistoryModal({ products, onClose }: { products: AccessoryProduct[]; onClose: () => void }) {
+  const [records, setRecords] = useState<BulkAddRecord[] | null>(null);
+  const [error, setError] = useState("");
+  const [printing, setPrinting] = useState<BulkAddRecord | null>(null);
+  const [notice, setNotice] = useState("");
+
+  const load = useCallback(async () => {
+    setError("");
+    try { setRecords(await fetchBulkAdds()); }
+    catch (e) { setError(e instanceof Error ? e.message : String(e)); }
+  }, []);
+  // Fetch on open; the state is set after the await, not in the effect itself.
+  useEffect(() => { const t = setTimeout(() => void load(), 0); return () => clearTimeout(t); }, [load]);
+
+  const byId = useMemo(() => new Map(products.map(p => [p.id, p])), [products]);
+
+  async function handlePrinted(record: BulkAddRecord, keys: string[]) {
+    const ids = keys.map(productIdFromLabelKey).filter((id): id is number => id !== null);
+    try {
+      await markBulkItemsPrinted(record.id, ids);
+      setNotice("");
+    } catch (e) {
+      setNotice(`Labels went to the printer, but could not be marked as printed: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    void load();
+  }
+
+  const when = (iso: string) => new Date(iso).toLocaleString("en-GB", { day: "2-digit", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit" });
+  const btn: React.CSSProperties = {
+    display: "flex", alignItems: "center", gap: 6, padding: "7px 12px", borderRadius: 8, fontSize: 12.5, fontWeight: 600,
+    fontFamily: "'Plus Jakarta Sans', sans-serif", cursor: "pointer", whiteSpace: "nowrap",
+  };
+
+  return createPortal(
+    <div style={{ position: "fixed", inset: 0, background: "rgba(0,0,0,0.6)", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 }}>
+      <div role="dialog" aria-label="Bulk history" style={{ background: "var(--bg-card)", border: "1px solid var(--border)", borderRadius: 16, width: "100%", maxWidth: 820, maxHeight: "90vh", display: "flex", flexDirection: "column", overflow: "hidden", fontFamily: "'Plus Jakarta Sans', sans-serif" }}>
+        <div style={{ padding: "14px 20px", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", gap: 12 }}>
+          <div style={{ flex: 1 }}>
+            <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-primary)" }}>Bulk History</div>
+            <div style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>Products added with Bulk Add, on any machine. Print a whole bulk add&apos;s labels at once.</div>
+          </div>
+          <button onClick={() => void load()} style={{ ...btn, border: "1px solid var(--border)", background: "transparent", color: "var(--text-secondary)" }}><RefreshCw size={13} /> Refresh</button>
+          <button onClick={onClose} aria-label="Close" style={{ background: "none", border: "none", cursor: "pointer", color: "var(--text-muted)", padding: 4 }}><X size={18} /></button>
+        </div>
+
+        <div style={{ flex: 1, minHeight: 0, overflow: "auto", padding: "12px 20px 18px", display: "grid", gap: 10, alignContent: "start" }}>
+          {notice && <div style={{ fontSize: 12.5, color: "#dc2626" }}>{notice}</div>}
+          {error && <div style={{ fontSize: 12.5, color: "#dc2626" }}>Could not load Bulk History: {error}</div>}
+          {!error && records === null && <div style={{ fontSize: 13, color: "var(--text-muted)" }}>Loading…</div>}
+          {records?.length === 0 && <div style={{ fontSize: 13, color: "var(--text-muted)" }}>Nothing yet. Products saved with Bulk Add show up here.</div>}
+          {records?.map(record => {
+            const state = bulkPrintState(record);
+            const badge = BULK_PRINT_BADGE[state];
+            const named = record.items.map(i => byId.get(i.productId)).filter((p): p is AccessoryProduct => !!p);
+            const labels = record.items.reduce((sum, i) => sum + i.qty, 0);
+            const categories = [...new Set(named.map(p => p.category))].join(", ");
+            return (
+              <div key={record.id} data-bulk-record={record.id} style={{ border: "1px solid var(--border)", borderRadius: 12, padding: "12px 14px", display: "flex", gap: 14, alignItems: "center", flexWrap: "wrap" }}>
+                <div style={{ flex: "1 1 320px", minWidth: 0 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <span style={{ fontSize: 13.5, fontWeight: 700, color: "var(--text-primary)" }}>{when(record.createdAt)}</span>
+                    <span style={{ fontSize: 11, fontWeight: 700, color: badge.color, border: `1px solid ${badge.color}`, borderRadius: 999, padding: "1px 8px" }}>{badge.text}</span>
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
+                    {record.items.length} product{record.items.length === 1 ? "" : "s"} · {labels} label{labels === 1 ? "" : "s"}
+                    {record.createdByName ? ` · by ${record.createdByName}` : ""}{categories ? ` · ${categories}` : ""}
+                  </div>
+                  <div title={named.map(p => p.name).join("\n")} style={{ fontSize: 11.5, color: "var(--text-muted)", marginTop: 3, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                    {named.map(p => p.name).join(", ") || "Its products were deleted."}
+                  </div>
+                </div>
+                <button
+                  onClick={() => setPrinting(record)}
+                  disabled={named.length === 0}
+                  style={{ ...btn, border: "1px solid var(--accent)", background: state === "none" || state === "partly" ? "var(--accent)" : "transparent", color: state === "none" || state === "partly" ? "var(--accent-fg)" : "var(--accent)", opacity: named.length === 0 ? 0.4 : 1, cursor: named.length === 0 ? "not-allowed" : "pointer" }}
+                >
+                  <Printer size={14} /> {state === "all" ? "Print again" : "Print labels"}
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      {printing && (
+        <PrintLabelsModal
+          title={`Print labels · bulk add of ${when(printing.createdAt)}`}
+          rows={bulkAddLabelRows(printing, products)}
+          qtyNote="added"
+          emptyText="Its products were deleted."
+          // Printed before: start those unticked, unless it's all of them, when
+          // "Print again" means every label again.
+          startOff={bulkPrintState(printing) === "all" ? [] : printedLabelKeys(printing)}
+          onPrinted={keys => void handlePrinted(printing, keys)}
+          onClose={() => setPrinting(null)}
         />
       )}
     </div>,
@@ -3428,6 +3573,7 @@ function AccessoriesTab({ accessories, loading, configured, saveProduct, deleteP
   const [batchesProduct, setBatchesProduct] = useState<AccessoryProduct | null>(null);
   const [renaming, setRenaming] = useState(false);
   const [bulkAdding, setBulkAdding] = useState(false);
+  const [bulkHistory, setBulkHistory] = useState(false);
   const [oldStockProduct, setOldStockProduct] = useState<AccessoryProduct | null>(null);
   const stockBatches = useStockBatches("accessory");
   const { reload: reloadProducts } = useAccessories();
@@ -3545,6 +3691,9 @@ function AccessoriesTab({ accessories, loading, configured, saveProduct, deleteP
           )}
           <button onClick={() => setBulkAdding(true)} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "transparent", color: "var(--text-secondary)", cursor: "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif", whiteSpace: "nowrap" }}>
             <Layers size={14} /> Bulk Add
+          </button>
+          <button onClick={() => setBulkHistory(true)} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 14px", borderRadius: 8, border: "1px solid var(--border)", background: "transparent", color: "var(--text-secondary)", cursor: "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif", whiteSpace: "nowrap" }}>
+            <History size={14} /> Bulk History
           </button>
           <button onClick={() => setEditProduct("new")} style={{ display: "flex", alignItems: "center", gap: 6, padding: "9px 16px", borderRadius: 8, border: "none", background: "var(--accent)", color: "#fff", cursor: "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif", whiteSpace: "nowrap" }}>
             <Plus size={14} /> {isMobile ? "Add" : "Add Product"}
@@ -3677,6 +3826,7 @@ function AccessoriesTab({ accessories, loading, configured, saveProduct, deleteP
           onClose={() => setBulkAdding(false)}
         />
       )}
+      {bulkHistory && <BulkHistoryModal products={accessories} onClose={() => setBulkHistory(false)} />}
       {renaming && <RenameProductsModal products={accessories} onClose={() => setRenaming(false)} />}
       {batchesProduct && <ProductBatchesModal product={batchesProduct} onClose={() => setBatchesProduct(null)} />}
       {oldStockProduct && (
