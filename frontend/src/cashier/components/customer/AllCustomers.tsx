@@ -3,7 +3,7 @@
 import { Fragment, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  Search, Plus, UserCheck, UserX, X,
+  Search, Plus, UserCheck, UserX, X, Download,
   Phone, Mail, Hash, Calendar, Wrench, ShoppingBag, Store, User, ChevronRight, Receipt, CreditCard, MessageSquare,
 } from "lucide-react";
 import { useRepair, dealerKey, type RepairJob } from "@/cashier/contexts/RepairContext";
@@ -13,6 +13,7 @@ import { useToast } from "@/lib/ui/toast";
 import { sendSms } from "@/lib/sms/client";
 import { renderCreditReminder, CREDIT_REMINDER_PURPOSE } from "@/lib/sms/creditReminders";
 import RecordCreditModal from "./RecordCreditModal";
+import { buildPhoneExport, downloadCsv } from "@/lib/customers/phoneExport";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -252,6 +253,7 @@ export default function AllCustomers({ only }: {
   const { jobs, dealers } = useRepair();
   const { accounts, reload: reloadAccounts } = useCreditAccounts();
   const { sales } = useSales();
+  const toast = useToast();
   const [search,        setSearch]        = useState("");
   const [statusFilter,  setStatusFilter]  = useState<CustomerStatus | "All">("All");
   const [kindFilter,    setKindFilter]    = useState<CustomerKind | "All" | "On account">("All");
@@ -406,6 +408,19 @@ export default function AllCustomers({ only }: {
     return matchSearch && matchStatus && matchKind;
   });
 
+  /** Whoever is listed right now (search and filters apply), as an SMS contacts file. */
+  function exportPhones() {
+    const result = buildPhoneExport(filtered);
+    if (result.exported === 0) { toast.error("No mobile numbers to export in this list."); return; }
+    const day = new Date().toISOString().slice(0, 10);
+    downloadCsv(result.csv, `${only === "Dealer" ? "dealer" : "customer"}-phones-${day}.csv`);
+    const skipped = [
+      result.noMobile ? `${result.noMobile} with no mobile number` : "",
+      result.duplicates ? `${result.duplicates} repeated number${result.duplicates === 1 ? "" : "s"}` : "",
+    ].filter(Boolean).join(", ");
+    toast.success(`Exported ${result.exported} number${result.exported === 1 ? "" : "s"}${skipped ? ` (left out: ${skipped})` : ""}`);
+  }
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16, flex: 1, minHeight: 0 }}>
 
@@ -445,7 +460,15 @@ export default function AllCustomers({ only }: {
           })}
         </div>
 
-        <span style={{ marginLeft: "auto", fontSize: 12, padding: "4px 12px", borderRadius: 8, background: "var(--bg-card)", border: "1px solid var(--border)", color: "var(--text-secondary)" }}>
+        <button
+          onClick={exportPhones}
+          title="Download the phone numbers of everyone in this list, in the Text.lk contacts format (Phone, FirstName)"
+          style={{ marginLeft: "auto", display: "flex", alignItems: "center", gap: 6, padding: "7px 13px", borderRadius: 9, fontSize: 12.5, fontWeight: 600, border: "1px solid var(--border)", background: "var(--bg-card)", color: "var(--text-secondary)", cursor: "pointer", whiteSpace: "nowrap", fontFamily: "'Plus Jakarta Sans', sans-serif" }}
+        >
+          <Download size={13} /> Export phones
+        </button>
+
+        <span style={{ fontSize: 12, padding: "4px 12px", borderRadius: 8, background: "var(--bg-card)", border: "1px solid var(--border)", color: "var(--text-secondary)" }}>
           {filtered.length}{" "}
           {only === "Dealer"
             ? (filtered.length === 1 ? "dealer" : "dealers")

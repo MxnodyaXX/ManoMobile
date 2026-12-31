@@ -785,7 +785,7 @@ function AdminApprovalModal({ request, onEntityAdded, onClose }: {
   onEntityAdded: (entityType: ApprovalRequest["entityType"], name: string) => void;
   onClose: () => void;
 }) {
-  const { adminCredentials, brands, categories, addCategory, addSubcategory, addBrand, addSupplier } = useInventory();
+  const { adminCredentials, brands, categories, addCategory, addSubcategory, addBrand, updateBrand, setBrandActive, addSupplier } = useInventory();
   // Admin and Cashier are both trusted to add a new brand/category/supplier
   // on their own login — asking them to re-type a second, separate admin
   // password here is friction with no security benefit. Only roles that
@@ -812,13 +812,31 @@ function AdminApprovalModal({ request, onEntityAdded, onClose }: {
 
   // Brand form
   const [brandName, setBrandName] = useState(request.newName);
-  const [brandType, setBrandTypeState] = useState<"device" | "accessory" | "both">(request.suggestedBrandType ?? "accessory");
+  /** A brand of this name is on record already: it gets the categories added,
+   *  rather than a second brand of the same name being refused. */
+  const existingBrand = useMemo(() => {
+    const q = brandName.trim().toLowerCase();
+    return q ? brands.find(b => b.name.trim().toLowerCase() === q) ?? null : null;
+  }, [brands, brandName]);
+  const startBrand = useMemo(
+    () => brands.find(b => b.name.trim().toLowerCase() === request.newName.trim().toLowerCase()) ?? null,
+    // Only what the form opened with sets the starting choices.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+  const [brandType, setBrandTypeState] = useState<"device" | "accessory" | "both">(() => {
+    // A device-only brand that now sells accessories too becomes both.
+    if (startBrand) return startBrand.type === "device" ? "both" : startBrand.type;
+    return request.suggestedBrandType ?? "accessory";
+  });
   const [brandCatIds, setBrandCatIds] = useState<number[]>(() => {
-    if (request.presetCategoryName) {
-      const c = categories.find(x => x.name === request.presetCategoryName);
-      return c ? [c.id] : [];
+    const preset = categories.find(x => x.name === request.presetCategoryName);
+    if (startBrand && startBrand.type !== "device") {
+      // No categories means every category already: leave that alone.
+      if (startBrand.categoryIds.length === 0) return [];
+      return preset && !startBrand.categoryIds.includes(preset.id) ? [...startBrand.categoryIds, preset.id] : startBrand.categoryIds;
     }
-    return [];
+    return preset ? [preset.id] : [];
   });
 
   // Supplier form
@@ -861,8 +879,15 @@ function AdminApprovalModal({ request, onEntityAdded, onClose }: {
         onEntityAdded("subcategory", created.name);
       } else if (request.entityType === "brand") {
         if (!brandName.trim()) { errs.name = "Name is required"; setAddErrors(errs); return; }
-        const created = await addBrand({ name: brandName.trim(), type: brandType, categoryIds: brandType === "device" ? [] : brandCatIds });
-        onEntityAdded("brand", created.name);
+        const fields = { type: brandType, categoryIds: brandType === "device" ? [] : brandCatIds };
+        if (existingBrand) {
+          const saved = await updateBrand(existingBrand.id, { name: existingBrand.name, ...fields });
+          if (!existingBrand.active) await setBrandActive(existingBrand.id, true);
+          onEntityAdded("brand", saved.name);
+        } else {
+          const created = await addBrand({ name: brandName.trim(), ...fields });
+          onEntityAdded("brand", created.name);
+        }
       } else {
         if (!suppName.trim()) { errs.name = "Name is required"; setAddErrors(errs); return; }
         const created = await addSupplier({ name: suppName.trim(), phone: suppPhone.trim(), email: suppEmail.trim(), brandIds: suppBrandIds });
@@ -890,7 +915,7 @@ function AdminApprovalModal({ request, onEntityAdded, onClose }: {
             </div>
             <div>
               <div style={{ fontSize: 15, fontWeight: 700, color: "var(--text-primary)" }}>
-                {step === "auth" ? "Admin Approval Required" : `Add New ${entityLabel}`}
+                {step === "auth" ? "Admin Approval Required" : request.entityType === "brand" && existingBrand ? "Add Brand to Categories" : `Add New ${entityLabel}`}
               </div>
               <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 1 }}>
                 {step === "auth" ? "Verify credentials to continue" : "Fill in the details below"}
@@ -906,7 +931,9 @@ function AdminApprovalModal({ request, onEntityAdded, onClose }: {
           <div style={{ padding: "10px 14px", borderRadius: 9, background: "var(--bg-surface)", border: "1px solid var(--border)", display: "flex", alignItems: "center", gap: 8 }}>
             <Plus size={13} color="var(--accent)" />
             <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-              Adding new <strong style={{ color: "var(--text-primary)" }}>{entityLabel}</strong>: &quot;{request.newName}&quot;
+              {request.entityType === "brand" && existingBrand
+                ? <>Existing <strong style={{ color: "var(--text-primary)" }}>Brand</strong>: &quot;{existingBrand.name}&quot;</>
+                : <>Adding new <strong style={{ color: "var(--text-primary)" }}>{entityLabel}</strong>: &quot;{request.newName}&quot;</>}
             </span>
           </div>
 
@@ -957,6 +984,12 @@ function AdminApprovalModal({ request, onEntityAdded, onClose }: {
                 <input type="text" value={brandName} onChange={e => setBrandName(e.target.value)} placeholder="e.g. Belkin"
                   style={{ ...iStyle, borderColor: addErrors.name ? "#dc2626" : "var(--border)" }} autoFocus />
                 {addErrors.name && <div style={{ fontSize: 11, color: "#dc2626", marginTop: 3 }}>{addErrors.name}</div>}
+                {existingBrand && !addErrors.name && (
+                  <div style={{ fontSize: 11.5, color: "#2563eb", marginTop: 4, lineHeight: 1.45 }}>
+                    &quot;{existingBrand.name}&quot; is already a brand{existingBrand.active ? "" : " (inactive, it will be made active again)"}.
+                    {" "}Tick the categories it should be in and save. Its products don&apos;t change.
+                  </div>
+                )}
               </div>
               <div>
                 <label style={labelStyle}>Brand Type</label>
@@ -1028,7 +1061,7 @@ function AdminApprovalModal({ request, onEntityAdded, onClose }: {
           <button onClick={onClose} style={{ padding: "8px 18px", borderRadius: 8, border: "1px solid var(--border)", background: "transparent", color: "var(--text-secondary)", cursor: "pointer", fontSize: 13, fontFamily: "'Plus Jakarta Sans', sans-serif" }}>Cancel</button>
           {step === "auth"
             ? <button onClick={handleAuth} style={{ padding: "8px 18px", borderRadius: 8, border: "none", background: "var(--accent)", color: "#fff", cursor: "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif" }}>Verify →</button>
-            : <button onClick={() => { if (!saving) void handleSave(); }} disabled={saving} style={{ padding: "8px 18px", borderRadius: 8, border: "none", background: "var(--accent)", color: "#fff", cursor: saving ? "wait" : "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif", opacity: saving ? 0.7 : 1 }}>{saving ? "Saving…" : `Save ${entityLabel}`}</button>
+            : <button onClick={() => { if (!saving) void handleSave(); }} disabled={saving} style={{ padding: "8px 18px", borderRadius: 8, border: "none", background: "var(--accent)", color: "#fff", cursor: saving ? "wait" : "pointer", fontSize: 13, fontWeight: 600, fontFamily: "'Plus Jakarta Sans', sans-serif", opacity: saving ? 0.7 : 1 }}>{saving ? "Saving…" : request.entityType === "brand" && existingBrand ? "Update Brand" : `Save ${entityLabel}`}</button>
           }
         </div>
       </div>
